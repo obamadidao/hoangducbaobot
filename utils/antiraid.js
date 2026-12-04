@@ -5,20 +5,29 @@ const fs = require("fs");
 // ==========================================
 // CẤU HÌNH KÊNH & THÔNG SỐ BẢO MẬT
 // ==========================================
-const TRAP_CHANNEL_ID = "1572544015713177731";         // Kênh bẫy anti-raid (không xóa tin nhắn tại đây)
-const HALL_OF_SHAME_CHANNEL_ID = "1572544068804812931"; // Kênh bảng-fong-thần
-const ADMIN_LOG_CHANNEL_ID = "1206506495076732929";     // Kênh log chi tiết cho Admin
-const GENERAL_CHAT_CHANNEL_ID = "1206335749864296560";  // Kênh chat chung
+const TRAP_CHANNEL_ID = "1572544015713177731";          // Kênh bẫy anti-raid (không xóa tin nhắn tại đây)
+const HALL_OF_SHAME_CHANNEL_ID = "1572544068804812931";  // Kênh bảng-fong-thần
+const ADMIN_LOG_CHANNEL_ID = "1206506495076732929";      // Kênh log chi tiết cho Admin
+const GENERAL_CHAT_CHANNEL_ID = "1206335749864296560";   // Kênh chat chung
 
 const crossChannelSpamTracker = new Map();
 const currentlyBanning = new Set();
 
-const SPAM_WINDOW_MS = 10000;              // Khung thời gian theo dõi 10 giây
-const SPAM_CROSS_CHANNEL_THRESHOLD = 3;    // Spam nội dung giống nhau ở 3 kênh khác nhau
-const SPAM_SAME_CHANNEL_THRESHOLD = 5;     // Spam nội dung giống nhau 5 lần cùng 1 kênh
-const SINGLE_MSG_MENTION_THRESHOLD = 12;   // Tối đa 12 tag trong 1 tin nhắn (cho phép tag 5-10 bạn rủ chơi game)
-const WINDOW_MENTION_THRESHOLD = 15;       // Tối đa 15 lượt tag cộng dồn trong 10 giây
-const CLEANUP_WINDOW_MS = 10 * 60 * 1000;  // Quét xóa tin nhắn 10 phút gần nhất
+const SPAM_WINDOW_MS = 10000;               // Khung thời gian theo dõi 10 giây
+const SPAM_CROSS_CHANNEL_THRESHOLD = 3;     // Spam nội dung giống nhau ở 3 kênh khác nhau
+const SPAM_SAME_CHANNEL_THRESHOLD = 5;      // Spam nội dung giống nhau 5 lần cùng 1 kênh
+const SINGLE_MSG_MENTION_THRESHOLD = 12;    // Tối đa 12 tag trong 1 tin nhắn
+const WINDOW_MENTION_THRESHOLD = 15;        // Tối đa 15 lượt tag cộng dồn trong 10 giây
+const CLEANUP_WINDOW_MS = 10 * 60 * 1000;   // Quét xóa tin nhắn 10 phút gần nhất
+
+// Cấu hình gom nhóm thông báo chống trôi kênh khi bị Raid
+const BATCH_WINDOW_MS = 3500;               // Chờ 3.5s để gom các acc bị ban liên tiếp thành 1 thông báo
+const MAX_BATCH_SIZE = 20;                  // Tối đa 20 acc/1 thông báo tổng hợp (tránh vượt 4096 ký tự Embed)
+const RAID_WAVE_WINDOW_MS = 15000;          // Cửa sổ 15s đo cường độ raid
+const RAID_WAVE_THRESHOLD = 3;              // >= 3 acc bị ban trong 15s => Kích hoạt chế độ Raid Alert
+
+const guildBanBatches = new Map();          // Lưu hàng đợi gom thông báo theo từng server
+const recentBanTimestamps = new Map();      // Đo tần suất ban để nhận diện đợt Raid lớn
 
 const STATS_FILE_PATH = path.join(__dirname, "..", "antiraid.json");
 
@@ -43,6 +52,15 @@ function getAndIncrementBanCount() {
     }
 
     return stats.totalBanned;
+}
+
+// Kiểm tra xem server có đang trong đợt tấn công Raid cường độ cao không
+function recordAndCheckRaidWave(guildId) {
+    const now = Date.now();
+    const list = (recentBanTimestamps.get(guildId) || []).filter(t => now - t < RAID_WAVE_WINDOW_MS);
+    list.push(now);
+    recentBanTimestamps.set(guildId, list);
+    return list.length >= RAID_WAVE_THRESHOLD;
 }
 
 // Tự động chuyển ID thô thành Tên hiển thị rõ ràng cho Admin Log
@@ -108,6 +126,173 @@ async function deleteUserMessagesInOtherChannels(guild, userId, excludedChannelI
     });
 
     await Promise.allSettled(tasks);
+}
+
+// Đưa thông tin đối tượng bị ban vào hàng đợi để gửi thông báo thông minh (Đơn lẻ hoặc Gom nhóm)
+function queueBanNotification(guild, record) {
+    const guildId = guild.id;
+    let batchState = guildBanBatches.get(guildId);
+
+    if (!batchState) {
+        batchState = { items: [], timer: null };
+        guildBanBatches.set(guildId, batchState);
+    }
+
+    batchState.items.push(record);
+
+    // Nếu đã gom đủ 20 người trong 1 đợt thì xả thông báo ngay lập tức để tránh tràn ký tự
+    if (batchState.items.length >= MAX_BATCH_SIZE) {
+        if (batchState.timer) clearTimeout(batchState.timer);
+        guildBanBatches.delete(guildId);
+        flushBanNotifications(guild, batchState.items).catch(err => console.error("❌ Lỗi flush batch:", err));
+        return;
+    }
+
+    // Đặt hẹn giờ 3.5 giây để chờ gom thêm nếu có raid liên tục
+    if (!batchState.timer) {
+        batchState.timer = setTimeout(() => {
+            const current = guildBanBatches.get(guildId);
+            guildBanBatches.delete(guildId);
+            if (current && current.items.length > 0) {
+                flushBanNotifications(guild, current.items).catch(err => console.error("❌ Lỗi flush batch:", err));
+            }
+        }, BATCH_WINDOW_MS);
+    }
+}
+
+// Xuất thông báo ra 3 kênh (Tự động chọn giao diện Đơn lẻ hoặc Tổng hợp chống trôi kênh)
+async function flushBanNotifications(guild, items) {
+    if (!items || items.length === 0) return;
+
+    const isBatch = items.length > 1;
+    const isUnderHeavyRaid = isBatch || items.some(i => i.isRaidWave);
+
+    const hallOfShameChannel = await guild.channels.fetch(HALL_OF_SHAME_CHANNEL_ID).catch(() => null);
+    const logChannel = await guild.channels.fetch(ADMIN_LOG_CHANNEL_ID).catch(() => null);
+    const generalChatChannel = await guild.channels.fetch(GENERAL_CHAT_CHANNEL_ID).catch(() => null);
+
+    // ==========================================
+    // TRƯỜNG HỢP 1: VI PHẠM ĐƠN LẺ (1 NGƯỜI)
+    // ==========================================
+    if (!isBatch) {
+        const item = items[0];
+
+        if (hallOfShameChannel) {
+            const shameEmbed = new EmbedBuilder()
+                .setColor("#ED4245")
+                .setTitle(`📜 BẢNG PHONG THẦN — ĐỐI TƯỢNG THỨ #${item.banNumber}`)
+                .setDescription(
+                    `# **${item.displayName}**\n` +
+                    `👤 **Tài khoản:** \`${item.tag}\` (<@${item.userId}>)\n` +
+                    `🆔 **ID:** \`${item.userId}\`\n` +
+                    `🚨 **Lý do xử lý:** ${item.publicReason}\n` +
+                    `⚖️ **Trạng thái:** Đã trục xuất vĩnh viễn khỏi máy chủ`
+                )
+                .setImage(item.largeAvatarUrl)
+                .setFooter({ text: `Hệ thống An ninh Tự động • Tổng số đã xử lý: #${item.banNumber}` })
+                .setTimestamp();
+
+            await hallOfShameChannel.send({ embeds: [shameEmbed] }).catch(() => null);
+        }
+
+        if (logChannel) {
+            const alertEmbed = new EmbedBuilder()
+                .setColor("#ED4245")
+                .setTitle(`🛡️ AN NINH: ĐÃ BAN TÀI KHOẢN PHÁ HOẠI (#${item.banNumber})`)
+                .setThumbnail(item.thumbAvatarUrl)
+                .addFields(
+                    { name: "👤 Đối tượng:", value: `**${item.tag}** (<@${item.userId}>)\nID: \`${item.userId}\``, inline: true },
+                    { name: "🚨 Lý do kỹ thuật:", value: `\`${item.adminReason}\``, inline: true },
+                    { name: "📍 Kênh kích hoạt:", value: `<#${item.channelId}>`, inline: true },
+                    { name: "📝 Nội dung bị chặn:", value: `\`\`\`${item.cleanedContent.slice(0, 500)}\`\`\``, inline: false }
+                )
+                .setFooter({
+                    text: item.isTrapChannel
+                        ? "Giữ nguyên tin nhắn tại kênh bẫy • Đã xóa tin nhắn 10 phút qua ở các kênh khác"
+                        : "Tự động xóa 100% tin nhắn trong 10 phút qua"
+                })
+                .setTimestamp();
+
+            if (item.spamImage) alertEmbed.setImage(item.spamImage);
+            await logChannel.send({ embeds: [alertEmbed] }).catch(() => null);
+        }
+
+        if (generalChatChannel && !isUnderHeavyRaid) {
+            const bonkGifPath = path.join(__dirname, "..", "assets", "images", "bonk.gif");
+            const bonkEmbed = new EmbedBuilder()
+                .setColor("#ED4245")
+                .setTitle("NGÔNG CUỒNG?")
+                .setDescription(`Quá bướng!! Thầy ở đây mà dám làm loạn à **<@${item.userId}>** (${item.tag}).\nPhệt ngay 1 chày vào mặt! 💥\n\n🫵 **Cái tội:** *${item.publicReason}*`)
+                .setImage("attachment://bonk.gif")
+                .setTimestamp();
+
+            await generalChatChannel.send({
+                embeds: [bonkEmbed],
+                files: [{ attachment: bonkGifPath, name: "bonk.gif" }]
+            }).catch(() => null);
+        }
+        return;
+    }
+
+    // ==========================================
+    // TRƯỜNG HỢP 2: ĐỢT RAID NHIỀU NGƯỜI (GOM 1 TIN NHẮN DUY NHẤT)
+    // ==========================================
+    const firstNum = items[0].banNumber;
+    const lastNum = items[items.length - 1].banNumber;
+
+    // 1. Bảng Phong Thần: Gom thành 1 sớ tổng hợp
+    if (hallOfShameChannel) {
+        const lines = items.map(
+            it => `• **#${it.banNumber}** — **${it.displayName}** (\`${it.tag}\` | \`${it.userId}\`) — *${it.publicReason}*`
+        );
+
+        const batchShameEmbed = new EmbedBuilder()
+            .setColor("#ED4245")
+            .setTitle(`🚨 BẢNG PHONG THẦN — ĐỢT TRUY QUÉT RAID (#${firstNum} → #${lastNum})`)
+            .setDescription(
+                `Hệ thống vừa chặn đứng đợt tấn công gồm **${items.length} tài khoản** và trục xuất vĩnh viễn:\n\n` +
+                lines.join("\n").slice(0, 3800)
+            )
+            .setFooter({ text: `Chế độ Chống Trôi Kênh Tự Động • Tổng số đã xử lý: #${lastNum}` })
+            .setTimestamp();
+
+        await hallOfShameChannel.send({ embeds: [batchShameEmbed] }).catch(() => null);
+    }
+
+    // 2. Log Admin: Gom chi tiết kỹ thuật vào 1 thẻ duy nhất
+    if (logChannel) {
+        const sampleContent = items[0].cleanedContent.slice(0, 300);
+        const detailLines = items.map(
+            it => `\`#${it.banNumber}\` **${it.tag}** (\`${it.userId}\`) • <#${it.channelId}> • \`${it.adminReason}\``
+        );
+
+        const batchLogEmbed = new EmbedBuilder()
+            .setColor("#ED4245")
+            .setTitle(`🛡️ BÁO CÁO CHẶN RAID HÀNG LOẠT: ${items.length} TÀI KHOẢN (#${firstNum} → #${lastNum})`)
+            .setDescription(detailLines.join("\n").slice(0, 3500))
+            .addFields({
+                name: "📝 Mẫu nội dung tấn công bị chặn:",
+                value: `\`\`\`${sampleContent}\`\`\``
+            })
+            .setFooter({ text: "Đã gom thông báo tự động để tránh làm trôi kênh Admin • Dọn sạch tin nhắn 10 phút qua" })
+            .setTimestamp();
+
+        await logChannel.send({ embeds: [batchLogEmbed] }).catch(() => null);
+    }
+
+    // 3. Kênh Chat chung: Chỉ gửi 1 cảnh báo gọn nhẹ (không xả GIF làm trôi chat member)
+    if (generalChatChannel) {
+        const raidAlertEmbed = new EmbedBuilder()
+            .setColor("#ED4245")
+            .setTitle("🛡️ HỆ THỐNG AN NINH ĐÃ KÍCH HOẠT LÁ CHẮN")
+            .setDescription(
+                `Phát hiện đợt tấn công spam/raid! Bot đã tự động trục xuất vĩnh viễn **${items.length} tài khoản** phá hoại và dọn sạch tin nhắn rác.\n` +
+                `📜 Danh sách chi tiết được niêm yết tại <#${HALL_OF_SHAME_CHANNEL_ID}>.`
+            )
+            .setTimestamp();
+
+        await generalChatChannel.send({ embeds: [raidAlertEmbed] }).catch(() => null);
+    }
 }
 
 async function handleAntiRaid(message, client, HOANG_DE_ROLE_ID) {
@@ -200,17 +385,15 @@ async function handleAntiRaid(message, client, HOANG_DE_ROLE_ID) {
 
     if (memberToBan && memberToBan.bannable) {
         try {
+            // 1. Thực thi lệnh BAN ngay lập tức (không chờ gửi thông báo)
             if (isTrapChannel) {
-                // 1. Ban với deleteMessageSeconds = 0 để GIỮ LẠI tin nhắn ở kênh bẫy anti-raid
                 await memberToBan.ban({
                     deleteMessageSeconds: 0,
                     reason: `🛡️ AntiRaid Trap: ${adminReason}`
                 });
-
-                // 2. Xóa tin nhắn trong 10 phút gần nhất ở tất cả các kênh KHÁC
-                await deleteUserMessagesInOtherChannels(guild, userId, TRAP_CHANNEL_ID);
+                // Chạy dọn dẹp các kênh khác bất đồng bộ để không nghẽn luồng ban
+                deleteUserMessagesInOtherChannels(guild, userId, TRAP_CHANNEL_ID).catch(() => null);
             } else {
-                // Xóa trực tiếp các tin nhắn spam đã ghi nhận
                 for (const rec of identicalSpams) {
                     if (rec.channelId === TRAP_CHANNEL_ID) continue;
                     const targetChan = await guild.channels.fetch(rec.channelId).catch(() => null);
@@ -220,88 +403,32 @@ async function handleAntiRaid(message, client, HOANG_DE_ROLE_ID) {
                     }
                 }
 
-                // Ban và tự động dọn sạch 10 phút tin nhắn
                 await memberToBan.ban({
                     deleteMessageSeconds: 10 * 60,
                     reason: `🛡️ AntiRaid: ${adminReason}`
                 });
             }
 
-            // Tăng số thứ tự người bị ban
+            // 2. Ghi nhận số thứ tự và đẩy vào hàng đợi thông báo thông minh
             const banNumber = getAndIncrementBanCount();
+            const isRaidWave = recordAndCheckRaidWave(guild.id);
             const cleanedContent = await cleanMentionText(guild, message.content);
-            const spamImage = message.attachments.first()?.url || null;
-            const largeAvatarUrl = message.author.displayAvatarURL({ extension: "png", size: 1024 });
 
-            // ==========================================
-            // 1. KÊNH BẢNG-FONG-THẦN (1572544068804812931)
-            // ==========================================
-            const hallOfShameChannel = await guild.channels.fetch(HALL_OF_SHAME_CHANNEL_ID).catch(() => null);
-            if (hallOfShameChannel) {
-                const displayName = message.author.globalName || message.author.username;
-                const shameEmbed = new EmbedBuilder()
-                    .setColor("#ED4245")
-                    .setTitle(`📜 BẢNG PHONG THẦN — ĐỐI TƯỢNG THỨ #${banNumber}`)
-                    .setDescription(
-                        `# **${displayName}**\n` +
-                        `👤 **Tài khoản:** \`${message.author.tag}\` (<@${userId}>)\n` +
-                        `🆔 **ID:** \`${userId}\`\n` +
-                        `🚨 **Lý do xử lý:** ${publicReason}\n` +
-                        `⚖️ **Trạng thái:** Đã trục xuất vĩnh viễn khỏi máy chủ`
-                    )
-                    .setImage(largeAvatarUrl)
-                    .setFooter({ text: `Hệ thống An ninh Tự động • Tổng số đã xử lý: #${banNumber}` })
-                    .setTimestamp();
-
-                await hallOfShameChannel.send({ embeds: [shameEmbed] }).catch(() => null);
-            }
-
-            // ==========================================
-            // 2. KÊNH LOG ADMIN CHI TIẾT (1206506495076732929)
-            // ==========================================
-            const logChannel = await guild.channels.fetch(ADMIN_LOG_CHANNEL_ID).catch(() => null);
-            if (logChannel) {
-                const alertEmbed = new EmbedBuilder()
-                    .setColor("#ED4245")
-                    .setTitle(`🛡️ AN NINH: ĐÃ BAN TÀI KHOẢN PHÁ HOẠI (#${banNumber})`)
-                    .setThumbnail(message.author.displayAvatarURL({ dynamic: true }))
-                    .addFields(
-                        { name: "👤 Đối tượng:", value: `**${message.author.tag}** (<@${userId}>)\nID: \`${userId}\``, inline: true },
-                        { name: "🚨 Lý do kỹ thuật:", value: `\`${adminReason}\``, inline: true },
-                        { name: "📍 Kênh kích hoạt:", value: `<#${message.channel.id}>`, inline: true },
-                        { name: "📝 Nội dung bị chặn:", value: `\`\`\`${cleanedContent.slice(0, 500)}\`\`\``, inline: false }
-                    )
-                    .setFooter({
-                        text: isTrapChannel
-                            ? "Giữ nguyên tin nhắn tại kênh bẫy • Đã xóa tin nhắn 10 phút qua ở các kênh khác"
-                            : "Tự động xóa 100% tin nhắn trong 10 phút qua"
-                    })
-                    .setTimestamp();
-
-                if (spamImage) alertEmbed.setImage(spamImage);
-
-                await logChannel.send({ embeds: [alertEmbed] }).catch(() => null);
-            }
-
-            // ==========================================
-            // 3. KÊNH CHAT CHUNG (1206335749864296560)
-            // ==========================================
-            const generalChatChannel = await guild.channels.fetch(GENERAL_CHAT_CHANNEL_ID).catch(() => null);
-            if (generalChatChannel) {
-                const bonkGifPath = path.join(__dirname, "..", "assets", "images", "bonk.gif");
-
-                const bonkEmbed = new EmbedBuilder()
-                    .setColor("#ED4245")
-                    .setTitle("NGÔNG CUỒNG?")
-                    .setDescription(`Quá bướng!! Thầy ở đây mà dám làm loạn à **<@${userId}>** (${message.author.tag}).\nPhệt ngay 1 chày vào mặt! 💥\n\n🫵 **Cái tội:** *${publicReason}*`)
-                    .setImage("attachment://bonk.gif")
-                    .setTimestamp();
-
-                await generalChatChannel.send({
-                    embeds: [bonkEmbed],
-                    files: [{ attachment: bonkGifPath, name: "bonk.gif" }]
-                }).catch(() => null);
-            }
+            queueBanNotification(guild, {
+                banNumber,
+                userId,
+                tag: message.author.tag,
+                displayName: message.author.globalName || message.author.username,
+                largeAvatarUrl: message.author.displayAvatarURL({ extension: "png", size: 1024 }),
+                thumbAvatarUrl: message.author.displayAvatarURL({ dynamic: true }),
+                adminReason,
+                publicReason,
+                channelId: message.channel.id,
+                cleanedContent,
+                spamImage: message.attachments.first()?.url || null,
+                isTrapChannel,
+                isRaidWave
+            });
         } catch (err) {
             console.error("❌ Lỗi AntiRaid Ban:", err);
         } finally {
