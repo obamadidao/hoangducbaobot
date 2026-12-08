@@ -4,6 +4,7 @@ const path = require("path");
 const { syncAllProfiles } = require("../utils/profileManager");
 const { syncAllStickies } = require("../utils/stickyManager");
 const { initCronJobs } = require("../utils/cronJobs");
+const { startDailyGreetingScheduler } = require("../utils/dailyGreetings");
 
 module.exports = {
     name: "ready",
@@ -59,7 +60,8 @@ module.exports = {
             console.error("❌ Lỗi đồng bộ tin nhắn ghim:", err);
         }
 
-        // --- 4. KHỞI CHẠY CRON JOBS ---
+        // --- 4. KHỞI CHẠY CRON JOBS & LỜI CHÚC HẰNG NGÀY ---
         initCronJobs(client);
+        startDailyGreetingScheduler(client);
     }
 };

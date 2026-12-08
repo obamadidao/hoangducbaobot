@@ -1,5 +1,6 @@
 const { handleAntiRaid } = require("../utils/antiraid");
 const { handleStickyMessage } = require("../utils/stickyManager");
+const { handleBossFirstMessage } = require("../utils/dailyGreetings");
 
 const HOANG_DE_ROLE = "1206317832674086944";
 
@@ -12,9 +13,12 @@ module.exports = {
         if (!message.author.bot) {
             const isSpamIntercepted = await handleAntiRaid(message, client, HOANG_DE_ROLE);
             if (isSpamIntercepted === true) return;
+
+            // 2. Chào Đại ca ở tin nhắn đầu tiên trong ngày tại kênh Chat chung
+            await handleBossFirstMessage(message);
         }
 
-        // 2. Đẩy tin nhắn ghim xuống cuối kênh (bao gồm cả khi bot khác nhắn tin)
+        // 3. Đẩy tin nhắn ghim xuống cuối kênh (bao gồm cả khi bot khác nhắn tin)
         await handleStickyMessage(message, client);
     }
 };
