@@ -13,7 +13,6 @@ const { addContributionFromDonate } = require("./levelManager");
 // ==========================================
 // CẤU HÌNH TÀI KHOẢN NGÂN HÀNG NHẬN QUỸ (SEPAY)
 // ==========================================
-const BANK_BIN = "970432";                      // Mã BIN VPBank: 970432
 const BANK_ACCOUNT_NO = "235934876";            // Số tài khoản VPBank của bạn
 const BANK_ACCOUNT_NAME = "DUONG HOANG PHUC";   // Tên chủ tài khoản viết hoa không dấu
 
@@ -22,10 +21,10 @@ const DONATOR_ROLE_ID = "";                     // (Tùy chọn) ID Role Mạnh 
 const SEPAY_API_KEY = "@Phuclamgiau200413";      // API Key khớp với cấu hình Webhook trên SePay
 
 const FUND_FILE_PATH = path.join(__dirname, "..", "server_fund.json");
+const PANEL_TITLE = "💎 ỦNG HỘ DUY TRÌ & PHÁT TRIỂN MÁY CHỦ";
 
 let isRefreshingSticky = false;
 let stickyDebounceTimer = null;
-let currentStickyMessageId = null;
 
 function readFundData() {
     try {
@@ -46,14 +45,14 @@ function writeFundData(data) {
     }
 }
 
+// Dùng máy chủ QR chính thức của SePay (không bị chặn IP server cloud Railway)
 function buildVietQrUrl(userId = "", amount = 0) {
-    const addInfo = encodeURIComponent(userId ? `QUY ${userId}` : "UNG HO SERVER");
-    const accountName = encodeURIComponent(BANK_ACCOUNT_NAME);
+    const des = encodeURIComponent(userId ? `QUY ${userId}` : "UNG HO SERVER");
     const amountParam = amount > 0 ? `&amount=${amount}` : "";
-    return `https://img.vietqr.io/image/${BANK_BIN}-${BANK_ACCOUNT_NO}-compact2.png?addInfo=${addInfo}&accountName=${accountName}${amountParam}`;
+    return `https://qr.sepay.vn/img?acc=${BANK_ACCOUNT_NO}&bank=VPBank&template=compact${amountParam}&des=${des}`;
 }
 
-// Đẩy bảng hướng dẫn & nút lấy QR xuống dưới cùng của kênh #💸donate
+// Đẩy bảng hướng dẫn & nút lấy QR xuống dưới cùng và tự dọn mọi bảng cũ bị trùng
 async function refreshFundStickyPanel(client) {
     if (isRefreshingSticky) return;
     isRefreshingSticky = true;
@@ -62,27 +61,40 @@ async function refreshFundStickyPanel(client) {
         const channel = await client.channels.fetch(FUND_CHANNEL_ID).catch(() => null);
         if (!channel || !channel.isTextBased()) return;
 
-        const data = readFundData();
-        const savedStickyId = currentStickyMessageId || data.stickyMessageId;
+        // Quét 15 tin nhắn gần nhất trong kênh để tìm tất cả bảng Donate cũ của bot
+        const recentMessages = await channel.messages.fetch({ limit: 15 }).catch(() => null);
+        const existingPanels = [];
 
-        // Kiểm tra tin nhắn cuối cùng trong kênh: nếu đã chính là bảng Donate này rồi thì KHÔNG gửi lại
-        const lastMessages = await channel.messages.fetch({ limit: 1 }).catch(() => null);
-        const lastMsg = lastMessages?.first();
-        if (lastMsg && lastMsg.id === savedStickyId) {
+        if (recentMessages) {
+            for (const msg of recentMessages.values()) {
+                if (
+                    msg.author?.id === client.user.id &&
+                    msg.embeds?.[0]?.title === PANEL_TITLE
+                ) {
+                    existingPanels.push(msg);
+                }
+            }
+        }
+
+        const latestMsgInChannel = recentMessages?.first();
+
+        // Nếu chỉ có đúng 1 bảng và nó đang nằm ở dưới cùng của kênh rồi -> giữ nguyên, không gửi lại
+        if (
+            existingPanels.length === 1 &&
+            latestMsgInChannel &&
+            latestMsgInChannel.id === existingPanels[0].id
+        ) {
             return;
         }
 
-        // Xóa bảng cũ nếu nó bị trôi lên trên
-        if (savedStickyId) {
-            const oldMsg = await channel.messages.fetch(savedStickyId).catch(() => null);
-            if (oldMsg) {
-                await oldMsg.delete().catch(() => null);
-            }
+        // Xóa toàn bộ bảng cũ (kể cả khi bị trùng 2 cái hoặc bị trôi lên trên)
+        for (const oldPanel of existingPanels) {
+            await oldPanel.delete().catch(() => null);
         }
 
         const embed = new EmbedBuilder()
             .setColor("#0068FF")
-            .setTitle("💎 ỦNG HỘ DUY TRÌ & PHÁT TRIỂN MÁY CHỦ")
+            .setTitle(PANEL_TITLE)
             .setDescription(
                 "Mọi đóng góp của các bạn đều được dùng để duy trì Bot, Server và tổ chức Event cho anh em!\n\n" +
                 "📌 **Cách ủng hộ tự động 24/7:**\n" +
@@ -104,7 +116,7 @@ async function refreshFundStickyPanel(client) {
         );
 
         const newMsg = await channel.send({ embeds: [embed], components: [row] });
-        currentStickyMessageId = newMsg.id;
+        const data = readFundData();
         data.stickyMessageId = newMsg.id;
         writeFundData(data);
     } catch (err) {
@@ -136,14 +148,12 @@ function startFundWebhookServer(client) {
 
     app.post("/webhook/sepay", async (req, res) => {
         try {
-            // 1. Kiểm tra API Key bảo mật từ SePay (Header: Authorization: Apikey <SEPAY_API_KEY>)
             const authHeader = req.headers["authorization"] || "";
             if (SEPAY_API_KEY && authHeader !== `Apikey ${SEPAY_API_KEY}`) {
                 return res.status(403).json({ success: false, message: "Invalid API Key" });
             }
 
             const payload = req.body;
-            // Chỉ xử lý giao dịch tiền VÀO ("in")
             if (payload.transferType !== "in") {
                 return res.status(200).json({ success: true, ignored: "not incoming transfer" });
             }
@@ -156,11 +166,9 @@ function startFundWebhookServer(client) {
                 return res.status(200).json({ success: true, ignored: "amount too small" });
             }
 
-            // Bóc tách ID Discord từ nội dung chuyển khoản dạng "QUY 678183931274854410"
             const userMatch = content.match(/QUY\s*([0-9]{17,20})/i);
             const userId = userMatch ? userMatch[1] : null;
 
-            // Bỏ qua hoàn toàn giao dịch cá nhân không có mã QUY <ID Discord>
             if (!userId) {
                 return res.status(200).json({ success: true, ignored: "personal transfer without QUY tag" });
             }
@@ -168,7 +176,6 @@ function startFundWebhookServer(client) {
             const fundData = readFundData();
             if (!Array.isArray(fundData.processedTxIds)) fundData.processedTxIds = [];
 
-            // Chống xử lý trùng lặp nếu SePay gửi lại webhook
             if (txId && fundData.processedTxIds.includes(txId)) {
                 return res.status(200).json({ success: true, ignored: "duplicate transaction" });
             }
@@ -191,12 +198,10 @@ function startFundWebhookServer(client) {
 
             const channel = await client.channels.fetch(FUND_CHANNEL_ID).catch(() => null);
 
-            // 2. Cộng âm thầm điểm Cống hiến (1.000đ = +1 EXP; nếu nhảy cấp mới hiện thông báo ở voice/chat chung)
             if (channel?.guild) {
                 await addContributionFromDonate(channel.guild, userId, amount);
             }
 
-            // 3. Gửi lời cảm ơn vào kênh #💸donate và đẩy bảng hướng dẫn xuống dưới cùng
             if (channel && channel.isTextBased()) {
                 const thankEmbed = new EmbedBuilder()
                     .setColor("#00C853")
@@ -257,7 +262,9 @@ async function handleFundButtonInteraction(interaction) {
             .setFooter({ text: "Tin nhắn này chỉ mình bạn nhìn thấy" });
 
         try {
-            const response = await fetch(qrUrl);
+            const response = await fetch(qrUrl, {
+                headers: { "User-Agent": "Mozilla/5.0" }
+            });
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
             const arrayBuffer = await response.arrayBuffer();
@@ -266,11 +273,9 @@ async function handleFundButtonInteraction(interaction) {
             qrEmbed.setImage("attachment://qr-donate.png");
             await interaction.editReply({ embeds: [qrEmbed], files: [qrAttachment] });
         } catch (err) {
-            console.error("❌ Lỗi tải ảnh VietQR:", err);
-            await interaction.editReply({
-                content: "⚠️ Không tải được ảnh QR tự động, bạn vui lòng chuyển khoản thủ công theo thông tin bên dưới nhé:",
-                embeds: [qrEmbed]
-            });
+            console.error("❌ Lỗi tải ảnh QR SePay:", err);
+            qrEmbed.setImage(qrUrl);
+            await interaction.editReply({ embeds: [qrEmbed] });
         }
         return true;
     }
