@@ -14,6 +14,9 @@ module.exports = {
     async execute(client) {
         console.log(`✅ Bot hoangducbao online: ${client.user.tag}`);
 
+        // Mở ngay cổng Webhook SePay 24/7 để Railway định tuyến không bị Timeout
+        startFundWebhookServer(client);
+
         // --- 1. TỰ ĐỘNG ĐĂNG KÝ (DEPLOY) SLASH COMMANDS VỚI DISCORD ---
         try {
             const commands = [];
@@ -66,7 +69,6 @@ module.exports = {
         initCronJobs(client);
         startDailyGreetingScheduler(client);
         startVoiceFameTracker(client);
-        startFundWebhookServer(client);
-        await refreshFundStickyPanel(client);
+        await refreshFundStickyPanel(client, true);
     }
 };
