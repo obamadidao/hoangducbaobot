@@ -1,11 +1,25 @@
 const fs = require("fs");
 const path = require("path");
-const { EmbedBuilder, PermissionFlagsBits } = require("discord.js");
+const { EmbedBuilder, PermissionFlagsBits, MessageType } = require("discord.js");
 
 const GENERAL_CHAT_CHANNEL_ID = "1206335749864296560"; // Kênh Chat chung mặc định
-const FUND_CHANNEL_ID = "THAY_ID_KENH_QR_VAO_DAY";    // Điền ID kênh QR để bot né kênh này khi báo Level Up
+const FUND_CHANNEL_ID = "1580100895432122428";         // Kênh #💸donate (cấm báo Level Up)
+const BOOST_CHANNEL_ID = "1206346357384806470";        // Kênh #🔥boost (cấm báo Level Up)
+const INVESTOR_ROLE_ID = "1258567277695995904";        // Role Nhà đầu tư khi boost
 
-const LEVELS_FILE_PATH = path.join(__dirname, "..", "user_levels.json");
+const BOOST_EXP_PER_UNIT = 40;
+const BOOST_VALID_MS = 30 * 24 * 60 * 60 * 1000; // Hiệu lực 1 lần boost = 30 ngày
+
+// Ưu tiên lưu vào ổ đĩa Volume của Railway (/data) để không bao giờ mất cấp độ khi deploy
+const DATA_DIR = process.env.RAILWAY_VOLUME_MOUNT_PATH || (fs.existsSync("/data") ? "/data" : path.join(__dirname, ".."));
+const LEVELS_FILE_PATH = path.join(DATA_DIR, "user_levels.json");
+
+const BOOST_MESSAGE_TYPES = new Set([
+    MessageType.GuildBoost,
+    MessageType.GuildBoostTier1,
+    MessageType.GuildBoostTier2,
+    MessageType.GuildBoostTier3
+]);
 
 function readLevelData() {
     try {
@@ -41,8 +55,16 @@ function ensureUserLevelProfile(data, userId) {
             fameLevel: 1,
             fameExp: 0,
             msgCountBuffer: 0,
-            voiceMinBuffer: 0
+            voiceMinBuffer: 0,
+            activeBoostTimestamps: [],
+            processedBoostMsgIds: []
         };
+    }
+    if (!Array.isArray(data[userId].activeBoostTimestamps)) {
+        data[userId].activeBoostTimestamps = [];
+    }
+    if (!Array.isArray(data[userId].processedBoostMsgIds)) {
+        data[userId].processedBoostMsgIds = [];
     }
     return data[userId];
 }
@@ -73,12 +95,14 @@ function renderProgressBar(currentExp, requiredExp, length = 12) {
     return `${"🟩".repeat(filled)}${"⬜".repeat(empty)} **${percent}%**`;
 }
 
-// Chọn kênh gửi thông báo Level Up (kênh đang nhắn / kênh text của room Voice đang ngồi / Chat chung)
+// Chọn kênh gửi thông báo Level Up (né tuyệt đối kênh #donate và #boost)
 async function resolveLevelUpChannel(guild, userId, preferredChannel = null) {
+    const blockedChannels = new Set([FUND_CHANNEL_ID, BOOST_CHANNEL_ID]);
+
     const canSend = (ch) =>
         ch &&
         ch.isTextBased() &&
-        ch.id !== FUND_CHANNEL_ID &&
+        !blockedChannels.has(ch.id) &&
         ch.permissionsFor(guild.members.me)?.has(PermissionFlagsBits.SendMessages);
 
     if (canSend(preferredChannel)) {
@@ -169,6 +193,84 @@ async function addContributionFromDonate(guild, userId, amountVnd) {
         leveledUp: profile.contribLevel > oldLevel,
         profile
     };
+}
+
+// 1B. Cộng +40 EXP Cống hiến khi thành viên Boost Server (bắt tin nhắn hệ thống trong kênh #🔥boost)
+async function handleGuildBoostMessage(message) {
+    if (!message.guild || !message.author || message.author.bot) return false;
+    if (message.channel.id !== BOOST_CHANNEL_ID) return false;
+    if (!BOOST_MESSAGE_TYPES.has(message.type)) return false;
+
+    const userId = message.author.id;
+    const data = readLevelData();
+    const profile = ensureUserLevelProfile(data, userId);
+
+    // Chống cộng trùng nếu tin nhắn hệ thống bị xử lý lại
+    if (profile.processedBoostMsgIds.includes(message.id)) return false;
+    profile.processedBoostMsgIds.push(message.id);
+    if (profile.processedBoostMsgIds.length > 50) {
+        profile.processedBoostMsgIds = profile.processedBoostMsgIds.slice(-50);
+    }
+
+    const now = Date.now();
+    // Dọn các mốc boost đã hết hạn 30 ngày trước khi ghi mốc mới
+    profile.activeBoostTimestamps = profile.activeBoostTimestamps.filter(ts => now - ts < BOOST_VALID_MS);
+    profile.activeBoostTimestamps.push(now);
+
+    const oldLevel = profile.contribLevel;
+    const updated = recalculateLevel(profile.contribLevel, profile.contribExp + BOOST_EXP_PER_UNIT);
+    profile.contribLevel = updated.level;
+    profile.contribExp = updated.exp;
+
+    writeLevelData(data);
+
+    console.log(`🚀 [Boost] +${BOOST_EXP_PER_UNIT} EXP Cống hiến cho ${message.author.tag} (${userId})`);
+
+    // Gửi thông báo lên cấp (tự động né kênh #boost để sang Chat chung)
+    if (profile.contribLevel > oldLevel) {
+        await sendLevelUpAnnouncement(message.guild, userId, "contrib", oldLevel, profile.contribLevel, profile, null);
+    }
+
+    return true;
+}
+
+// 1C. Thu hồi EXP Cống hiến nếu người dùng gỡ Boost / mất role Nhà đầu tư trong thời gian còn hiệu lực
+async function handleGuildBoostRevoke(oldMember, newMember) {
+    if (!newMember?.guild || newMember.user?.bot) return false;
+
+    const hadInvestorRole = oldMember.roles?.cache?.has(INVESTOR_ROLE_ID);
+    const hasInvestorRole = newMember.roles?.cache?.has(INVESTOR_ROLE_ID);
+    const lostPremium = Boolean(oldMember.premiumSince) && !newMember.premiumSince;
+
+    // Chỉ thu hồi khi thành viên bị gỡ role Nhà đầu tư hoặc dừng boost hoàn toàn
+    if (!(hadInvestorRole && !hasInvestorRole) && !lostPremium) {
+        return false;
+    }
+
+    const userId = newMember.id;
+    const data = readLevelData();
+    const profile = ensureUserLevelProfile(data, userId);
+
+    const now = Date.now();
+    const validBoosts = profile.activeBoostTimestamps.filter(ts => now - ts < BOOST_VALID_MS);
+
+    if (validBoosts.length === 0) {
+        profile.activeBoostTimestamps = [];
+        writeLevelData(data);
+        return false;
+    }
+
+    const revokeExp = validBoosts.length * BOOST_EXP_PER_UNIT;
+    profile.activeBoostTimestamps = [];
+
+    const updated = recalculateLevel(profile.contribLevel, profile.contribExp - revokeExp);
+    profile.contribLevel = updated.level;
+    profile.contribExp = updated.exp;
+
+    writeLevelData(data);
+
+    console.log(`⚠️ [Boost Revoked] Đã thu hồi ${revokeExp} EXP Cống hiến của ${newMember.user.tag} (${userId})`);
+    return true;
 }
 
 // 2. Cộng EXP Danh vọng từ Chat (10 tin nhắn ở mọi kênh = +1 EXP)
@@ -324,6 +426,8 @@ module.exports = {
     getRequiredExpForNextLevel,
     renderProgressBar,
     addContributionFromDonate,
+    handleGuildBoostMessage,
+    handleGuildBoostRevoke,
     trackMessageForFame,
     startVoiceFameTracker,
     getUserLevelProfile,

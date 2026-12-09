@@ -1,7 +1,7 @@
 const { handleAntiRaid } = require("../utils/antiraid");
 const { handleStickyMessage } = require("../utils/stickyManager");
 const { handleBossFirstMessage } = require("../utils/dailyGreetings");
-const { trackMessageForFame } = require("../utils/levelManager");
+const { trackMessageForFame, handleGuildBoostMessage } = require("../utils/levelManager");
 const { handleFundChannelMessage } = require("../utils/fundManager");
 
 const HOANG_DE_ROLE = "1206317832674086944";
@@ -11,8 +11,13 @@ module.exports = {
     async execute(message, client) {
         if (!message.guild) return;
 
+        // 0. Kiểm tra tin nhắn hệ thống Boost Server (+40 EXP Cống hiến / boost)
+        if (message.system) {
+            await handleGuildBoostMessage(message);
+        }
+
         // 1. Bảo vệ Anti-Raid & Bẫy kênh (chỉ kiểm tra tin nhắn của người dùng)
-        if (!message.author.bot) {
+        if (!message.author.bot && !message.system) {
             const isSpamIntercepted = await handleAntiRaid(message, client, HOANG_DE_ROLE);
             if (isSpamIntercepted === true) return;
 
