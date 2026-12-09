@@ -308,9 +308,9 @@ function startFundWebhookServer(client) {
         }
     });
 
-    const PORT = process.env.PORT || 3000;
-    app.listen(PORT, () => {
-        console.log(`🌐 Cổng Webhook SePay 24/7 đang lắng nghe tại Port ${PORT} (Data: ${DATA_DIR})`);
+    const PORT = Number(process.env.PORT) || 3000;
+    app.listen(PORT, "0.0.0.0", () => {
+        console.log(`🌐 Cổng Webhook SePay 24/7 đang lắng nghe tại 0.0.0.0:${PORT} (Data: ${DATA_DIR})`);
     });
 }
 
