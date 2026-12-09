@@ -152,7 +152,7 @@ async function sendLevelUpAnnouncement(guild, userId, category, oldLevel, newLev
         .setThumbnail(user.displayAvatarURL({ extension: "png", size: 256 }))
         .setDescription(
             `### 🎉 LEVEL ${oldLevel} ➔ **LEVEL ${newLevel}**\n` +
-            `${typeLabel} *(Lv.${newLevel + 1})*:\n` +
+            `${typeLabel} *(Lv.${newLevel})*:\n` +
             `${bar} (\`${currentExp}/${reqExp} EXP\`)`
         )
         .setFooter({ text: "Gõ /level để xem hồ sơ cấp độ" })
