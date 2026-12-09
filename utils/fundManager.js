@@ -19,6 +19,7 @@ const FUND_FILE_PATH = path.join(__dirname, "..", "server_fund.json");
 
 let isRefreshingSticky = false;
 let stickyDebounceTimer = null;
+let currentStickyMessageId = null;
 
 function readFundData() {
     try {
@@ -56,9 +57,18 @@ async function refreshFundStickyPanel(client) {
         if (!channel || !channel.isTextBased()) return;
 
         const data = readFundData();
+        const savedStickyId = currentStickyMessageId || data.stickyMessageId;
 
-        if (data.stickyMessageId) {
-            const oldMsg = await channel.messages.fetch(data.stickyMessageId).catch(() => null);
+        // Kiểm tra tin nhắn cuối cùng trong kênh: nếu đã chính là bảng Donate này rồi thì KHÔNG gửi lại
+        const lastMessages = await channel.messages.fetch({ limit: 1 }).catch(() => null);
+        const lastMsg = lastMessages?.first();
+        if (lastMsg && lastMsg.id === savedStickyId) {
+            return;
+        }
+
+        // Xóa bảng cũ nếu nó bị trôi lên trên
+        if (savedStickyId) {
+            const oldMsg = await channel.messages.fetch(savedStickyId).catch(() => null);
             if (oldMsg) {
                 await oldMsg.delete().catch(() => null);
             }
@@ -88,6 +98,7 @@ async function refreshFundStickyPanel(client) {
         );
 
         const newMsg = await channel.send({ embeds: [embed], components: [row] });
+        currentStickyMessageId = newMsg.id;
         data.stickyMessageId = newMsg.id;
         writeFundData(data);
     } catch (err) {
@@ -97,17 +108,15 @@ async function refreshFundStickyPanel(client) {
     }
 }
 
-// Tự đẩy bảng QR xuống đáy nếu có tin nhắn mới xuất hiện trong kênh
+// Chỉ đẩy bảng QR xuống đáy khi có NGƯỜI DÙNG nhắn tin mới vào kênh (bỏ qua tin nhắn của Bot)
 function handleFundChannelMessage(message, client) {
     if (!message.guild || message.channel.id !== FUND_CHANNEL_ID) return;
-
-    const data = readFundData();
-    if (message.id === data.stickyMessageId) return;
+    if (message.author?.bot) return;
 
     if (stickyDebounceTimer) clearTimeout(stickyDebounceTimer);
     stickyDebounceTimer = setTimeout(() => {
         refreshFundStickyPanel(client);
-    }, 1500);
+    }, 2000);
 }
 
 // ==========================================
