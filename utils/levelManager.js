@@ -87,7 +87,7 @@ function recalculateLevel(currentLevel, currentExp) {
     return { level, exp };
 }
 
-function renderProgressBar(currentExp, requiredExp, length = 12) {
+function renderProgressBar(currentExp, requiredExp, length = 10) {
     const ratio = Math.min(1, Math.max(0, currentExp / requiredExp));
     const filled = Math.round(ratio * length);
     const empty = length - filled;
@@ -122,7 +122,7 @@ async function resolveLevelUpChannel(guild, userId, preferredChannel = null) {
     return null;
 }
 
-// Gửi thẻ chúc mừng khi thực sự lên cấp
+// Gửi thẻ thông báo lên cấp gọn gàng
 async function sendLevelUpAnnouncement(guild, userId, category, oldLevel, newLevel, profile, preferredChannel = null) {
     if (!guild || newLevel <= oldLevel) return;
 
@@ -136,34 +136,30 @@ async function sendLevelUpAnnouncement(guild, userId, category, oldLevel, newLev
     const displayName = member?.displayName || user.globalName || user.username;
     const isContrib = category === "contrib";
 
-    const typeTitle = isContrib ? "CẤP ĐỘ CỐNG HIẾN" : "CẤP ĐỘ DANH VỌNG";
-    const badgeIcon = isContrib ? "💎" : "🌟";
+    const typeLabel = isContrib ? "💎 Cấp độ Cống hiến" : "🌟 Cấp độ Danh vọng";
     const embedColor = isContrib ? "#00B0F4" : "#F1C40F";
 
     const currentExp = isContrib ? profile.contribExp : profile.fameExp;
     const reqExp = getRequiredExpForNextLevel(newLevel);
-    const bar = renderProgressBar(currentExp, reqExp, 10);
+    const bar = renderProgressBar(currentExp, reqExp, 8);
 
     const levelUpEmbed = new EmbedBuilder()
         .setColor(embedColor)
         .setAuthor({
-            name: `${typeTitle} • LEVEL UP!`,
+            name: displayName,
             iconURL: user.displayAvatarURL({ dynamic: true })
         })
         .setThumbnail(user.displayAvatarURL({ extension: "png", size: 256 }))
         .setDescription(
-            `### ${badgeIcon} LEVEL ${oldLevel}  ➔  **LEVEL ${newLevel}**\n` +
-            `Chúc mừng **${displayName}** đã thăng hạng **${typeTitle}**!\n\n` +
-            `📊 **Tiến trình cấp tiếp theo (Lv.${newLevel + 1}):**\n` +
+            `### 🎉 LEVEL ${oldLevel} ➔ **LEVEL ${newLevel}**\n` +
+            `${typeLabel} *(Lv.${newLevel + 1})*:\n` +
             `${bar} (\`${currentExp}/${reqExp} EXP\`)`
         )
-        .setFooter({ text: "Gõ /level để xem hồ sơ cấp độ cá nhân" })
+        .setFooter({ text: "Gõ /level để xem hồ sơ cấp độ" })
         .setTimestamp();
 
     await targetChannel.send({
-        content: `🎉 ** <@${userId}>** đã lên **${typeTitle} Level ${newLevel}**!`,
-        embeds: [levelUpEmbed],
-        allowedMentions: { users: [userId] }
+        embeds: [levelUpEmbed]
     }).catch(err => console.error("❌ Lỗi gửi thông báo Level Up:", err));
 }
 
@@ -224,8 +220,6 @@ async function handleGuildBoostMessage(message) {
 
     writeLevelData(data);
 
-    console.log(`🚀 [Boost] +${BOOST_EXP_PER_UNIT} EXP Cống hiến cho ${message.author.tag} (${userId})`);
-
     // Gửi thông báo lên cấp (tự động né kênh #boost để sang Chat chung)
     if (profile.contribLevel > oldLevel) {
         await sendLevelUpAnnouncement(message.guild, userId, "contrib", oldLevel, profile.contribLevel, profile, null);
@@ -242,7 +236,6 @@ async function handleGuildBoostRevoke(oldMember, newMember) {
     const hasInvestorRole = newMember.roles?.cache?.has(INVESTOR_ROLE_ID);
     const lostPremium = Boolean(oldMember.premiumSince) && !newMember.premiumSince;
 
-    // Chỉ thu hồi khi thành viên bị gỡ role Nhà đầu tư hoặc dừng boost hoàn toàn
     if (!(hadInvestorRole && !hasInvestorRole) && !lostPremium) {
         return false;
     }
@@ -268,8 +261,6 @@ async function handleGuildBoostRevoke(oldMember, newMember) {
     profile.contribExp = updated.exp;
 
     writeLevelData(data);
-
-    console.log(`⚠️ [Boost Revoked] Đã thu hồi ${revokeExp} EXP Cống hiến của ${newMember.user.tag} (${userId})`);
     return true;
 }
 
