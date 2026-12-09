@@ -6,7 +6,7 @@ const fs = require("fs");
 // CẤU HÌNH KÊNH & THÔNG SỐ BẢO MẬT
 // ==========================================
 const TRAP_CHANNEL_ID = "1572544015713177731";          // Kênh bẫy anti-raid (không xóa tin nhắn tại đây)
-const HALL_OF_SHAME_CHANNEL_ID = "1572544068804812931";  // Kênh bảng-fong-thần
+const HALL_OF_SHAME_CHANNEL_ID = "1580082510136737923";  // Kênh bảng-fong-thần
 const ADMIN_LOG_CHANNEL_ID = "1206506495076732929";      // Kênh log chi tiết cho Admin
 const GENERAL_CHAT_CHANNEL_ID = "1206335749864296560";   // Kênh chat chung
 

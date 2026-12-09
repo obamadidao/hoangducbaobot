@@ -5,6 +5,8 @@ const { syncAllProfiles } = require("../utils/profileManager");
 const { syncAllStickies } = require("../utils/stickyManager");
 const { initCronJobs } = require("../utils/cronJobs");
 const { startDailyGreetingScheduler } = require("../utils/dailyGreetings");
+const { startVoiceFameTracker } = require("../utils/levelManager");
+const { startFundWebhookServer, refreshFundStickyPanel } = require("../utils/fundManager");
 
 module.exports = {
     name: "ready",
@@ -60,8 +62,11 @@ module.exports = {
             console.error("❌ Lỗi đồng bộ tin nhắn ghim:", err);
         }
 
-        // --- 4. KHỞI CHẠY CRON JOBS & LỜI CHÚC HẰNG NGÀY ---
+        // --- 4. KHỞI CHẠY CRON JOBS, LỜI CHÚC, VOICE EXP & QUỸ DONATE QR ---
         initCronJobs(client);
         startDailyGreetingScheduler(client);
+        startVoiceFameTracker(client);
+        startFundWebhookServer(client);
+        await refreshFundStickyPanel(client);
     }
 };

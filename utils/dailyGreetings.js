@@ -78,7 +78,7 @@ function readState() {
         lastMorningIndex: -1,
         lastNightDate: "",
         lastNightIndex: -1,
-        lastBossGreetDate: ""
+        lastBossCycleKey: ""
     };
 }
 
@@ -90,9 +90,9 @@ function writeState(state) {
     }
 }
 
-// Lấy thông tin ngày giờ hiện tại theo múi giờ Việt Nam (UTC+7)
-function getVietnamTimeInfo() {
-    const now = new Date();
+// Lấy thông tin ngày giờ theo múi giờ Việt Nam (UTC+7), hỗ trợ dịch chuyển offsetMs
+function getVietnamTimeInfo(offsetMs = 0) {
+    const targetDate = new Date(Date.now() + offsetMs);
     const formatter = new Intl.DateTimeFormat("en-CA", {
         timeZone: "Asia/Ho_Chi_Minh",
         year: "numeric",
@@ -103,7 +103,7 @@ function getVietnamTimeInfo() {
         hour12: false
     });
 
-    const parts = formatter.formatToParts(now);
+    const parts = formatter.formatToParts(targetDate);
     const getPart = (type) => parts.find(p => p.type === type)?.value || "00";
 
     const year = getPart("year");
@@ -113,7 +113,7 @@ function getVietnamTimeInfo() {
     const minute = Number(getPart("minute"));
 
     return {
-        dateKey: `${year}-${month}-${day}`, // VD: "2026-12-08"
+        dateKey: `${year}-${month}-${day}`,
         hour,
         minute
     };
@@ -134,10 +134,10 @@ function pickRandomDifferent(list, lastIndex) {
 // ==========================================
 function startDailyGreetingScheduler(client) {
     const checkAndSend = async () => {
-        const { dateKey, hour, minute } = getVietnamTimeInfo();
+        const { dateKey, hour, minute } = getVietnamTimeInfo(0);
         const state = readState();
 
-        // 7:00 sáng giờ Việt Nam (kiểm tra trong khoảng 07:00 - 07:02 để không bao giờ bị lỡ nhịp)
+        // 7:00 sáng giờ Việt Nam
         if (hour === 7 && minute <= 2 && state.lastMorningDate !== dateKey) {
             const channel = await client.channels.fetch(GENERAL_CHAT_CHANNEL_ID).catch(() => null);
             if (channel && channel.isTextBased()) {
@@ -170,32 +170,46 @@ function startDailyGreetingScheduler(client) {
         }
     };
 
-    // Kiểm tra ngay khi bot khởi động và lặp lại mỗi 20 giây
     checkAndSend();
     setInterval(checkAndSend, 20 * 1000);
 }
 
 // ==========================================
-// 2. CHÀO ĐẠI CA Ở TIN NHẮN ĐẦU TIÊN TRONG NGÀY TẠI CHAT CHUNG
+// 2. CHÀO ĐẠI CA Ở TIN NHẮN ĐẦU TIÊN TRONG CHU KỲ NGÀY (02:00 HÔM NAY -> 01:59 HÔM SAU)
 // ==========================================
 async function handleBossFirstMessage(message) {
     if (!message.guild || message.author.bot) return false;
     if (message.author.id !== BOSS_USER_ID) return false;
     if (message.channel.id !== GENERAL_CHAT_CHANNEL_ID) return false;
 
-    const { dateKey } = getVietnamTimeInfo();
+    // Giờ thực tế tại VN để phân loại 3 khung lời chào
+    const { hour } = getVietnamTimeInfo(0);
+
+    // Lùi 2 tiếng để 00:00 -> 01:59 sáng vẫn tính chung chu kỳ ngày hôm trước (chống chào 2 lần xuyên đêm)
+    const { dateKey: bossCycleKey } = getVietnamTimeInfo(-2 * 60 * 60 * 1000);
+
     const state = readState();
+    const recordedKey = state.lastBossCycleKey || state.lastBossGreetDate || "";
 
-    // Hôm nay đã chào rồi thì bỏ qua
-    if (state.lastBossGreetDate === dateKey) return false;
+    // Chu kỳ hôm nay đã chào rồi thì bỏ qua
+    if (recordedKey === bossCycleKey) return false;
 
-    // Đánh dấu đã chào trước khi gửi để tránh race condition nếu đại ca gửi 2 tin liên tiếp
-    state.lastBossGreetDate = dateKey;
+    // Lưu trạng thái trước khi gửi để chống chào đúp nếu gửi 2 tin liên tiếp
+    state.lastBossCycleKey = bossCycleKey;
     writeState(state);
+
+    let greetingText = "";
+    if (hour >= 18 && hour < 23) {
+        greetingText = `Chúc đại ca <@${BOSS_USER_ID}> buổi tối vui vẻ`;
+    } else if (hour >= 23 || hour < 2) {
+        greetingText = `Đại ca <@${BOSS_USER_ID}> chưa ngủ hả đại ca`;
+    } else {
+        greetingText = `Em chào đại ca <@${BOSS_USER_ID}>, chúc đại ca một ngày tốt lành 😘`;
+    }
 
     try {
         await message.reply({
-            content: `Em chào đại ca <@${BOSS_USER_ID}>, chúc đại ca một ngày tốt lành 😘`,
+            content: greetingText,
             allowedMentions: {
                 users: [BOSS_USER_ID],
                 repliedUser: true

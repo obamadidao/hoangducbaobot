@@ -15,7 +15,7 @@ const {
     saveImagesPermanently
 } = require("../utils/profileManager");
 const { bumpStickyMessage, clearStickyState } = require("../utils/stickyManager");
-
+const { handleFundButtonInteraction } = require("../utils/fundManager");
 const HOANG_DE_ROLE = "1206317832674086944";
 
 function isSelfAllowed(member) {
@@ -56,6 +56,8 @@ module.exports = {
             // ==========================================
             // A. XỬ LÝ CHẠY LỆNH SLASH COMMANDS
             // ==========================================
+            // Xử lý nút bấm Lấy mã QR cá nhân & Bảng Vàng Donate
+            if (await handleFundButtonInteraction(interaction)) return;
             if (interaction.isChatInputCommand()) {
                 const { commandName, channelId, member, user } = interaction;
 

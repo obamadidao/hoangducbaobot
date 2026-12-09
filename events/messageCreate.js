@@ -1,6 +1,8 @@
 const { handleAntiRaid } = require("../utils/antiraid");
 const { handleStickyMessage } = require("../utils/stickyManager");
 const { handleBossFirstMessage } = require("../utils/dailyGreetings");
+const { trackMessageForFame } = require("../utils/levelManager");
+const { handleFundChannelMessage } = require("../utils/fundManager");
 
 const HOANG_DE_ROLE = "1206317832674086944";
 
@@ -16,9 +18,15 @@ module.exports = {
 
             // 2. Chào Đại ca ở tin nhắn đầu tiên trong ngày tại kênh Chat chung
             await handleBossFirstMessage(message);
+
+            // 3. Tích lũy tin nhắn cộng điểm Danh vọng (10 tin = +1 EXP)
+            await trackMessageForFame(message);
         }
 
-        // 3. Đẩy tin nhắn ghim xuống cuối kênh (bao gồm cả khi bot khác nhắn tin)
+        // 4. Giữ bảng QR Donate luôn nằm ở cuối kênh QR
+        handleFundChannelMessage(message, client);
+
+        // 5. Đẩy tin nhắn ghim xuống cuối kênh (bao gồm cả khi bot khác nhắn tin)
         await handleStickyMessage(message, client);
     }
 };
