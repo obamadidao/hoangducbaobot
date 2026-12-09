@@ -1,7 +1,13 @@
 const express = require("express");
 const fs = require("fs");
 const path = require("path");
-const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require("discord.js");
+const {
+    EmbedBuilder,
+    ActionRowBuilder,
+    ButtonBuilder,
+    ButtonStyle,
+    AttachmentBuilder
+} = require("discord.js");
 const { addContributionFromDonate } = require("./levelManager");
 
 // ==========================================
@@ -236,19 +242,36 @@ async function handleFundButtonInteraction(interaction) {
     if (!interaction.isButton()) return false;
 
     if (interaction.customId === "btn_get_donate_qr") {
+        await interaction.deferReply({ flags: 64 });
+
         const qrUrl = buildVietQrUrl(interaction.user.id);
         const qrEmbed = new EmbedBuilder()
             .setColor("#0068FF")
             .setTitle("📲 MÃ QR ỦNG HỘ CÁ NHÂN CỦA BẠN")
             .setDescription(
                 `Chào <@${interaction.user.id}>, hãy dùng **ZaloPay**, **MoMo** hoặc **App Ngân hàng** quét mã dưới đây:\n\n` +
-                `📝 **Nội dung chuyển khoản (tự điền):** \`QUY ${interaction.user.id}\`\n` +
-                `⚠️ *Giữ nguyên nội dung chuyển khoản để bot tự động nhận diện và vinh danh bạn!*`
+                `🏦 **Ngân hàng:** VPBank — STK: \`${BANK_ACCOUNT_NO}\` (${BANK_ACCOUNT_NAME})\n` +
+                `📝 **Nội dung chuyển khoản (bắt buộc):** \`QUY ${interaction.user.id}\`\n` +
+                `⚠️ *Giữ nguyên nội dung chuyển khoản để bot tự động nhận diện và cộng điểm Cống hiến!*`
             )
-            .setImage(qrUrl)
             .setFooter({ text: "Tin nhắn này chỉ mình bạn nhìn thấy" });
 
-        await interaction.reply({ embeds: [qrEmbed], flags: 64 });
+        try {
+            const response = await fetch(qrUrl);
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+            const arrayBuffer = await response.arrayBuffer();
+            const qrAttachment = new AttachmentBuilder(Buffer.from(arrayBuffer), { name: "qr-donate.png" });
+
+            qrEmbed.setImage("attachment://qr-donate.png");
+            await interaction.editReply({ embeds: [qrEmbed], files: [qrAttachment] });
+        } catch (err) {
+            console.error("❌ Lỗi tải ảnh VietQR:", err);
+            await interaction.editReply({
+                content: "⚠️ Không tải được ảnh QR tự động, bạn vui lòng chuyển khoản thủ công theo thông tin bên dưới nhé:",
+                embeds: [qrEmbed]
+            });
+        }
         return true;
     }
 
