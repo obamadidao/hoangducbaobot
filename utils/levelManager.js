@@ -161,7 +161,7 @@ async function sendLevelUpAnnouncement(guild, userId, category, oldLevel, newLev
         .setTimestamp();
 
     await targetChannel.send({
-        content: `🎉 **| <@${userId}>** đã lên **${typeTitle} Level ${newLevel}**!`,
+        content: `🎉 ** <@${userId}>** đã lên **${typeTitle} Level ${newLevel}**!`,
         embeds: [levelUpEmbed],
         allowedMentions: { users: [userId] }
     }).catch(err => console.error("❌ Lỗi gửi thông báo Level Up:", err));

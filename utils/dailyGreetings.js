@@ -8,7 +8,9 @@ const GENERAL_CHAT_CHANNEL_ID = "1206335749864296560"; // Kênh Chat chung
 const MY_NU_ROLE_ID = "1206357280937873489";           // Role @Mỹ nữ
 const BOSS_USER_ID = "678183931274854410";             // Đại ca phuc1311_
 
-const STATE_FILE_PATH = path.join(__dirname, "..", "daily_greetings.json");
+// Ưu tiên lưu vào ổ đĩa Volume của Railway (/data) để không bị reset khi deploy lại code
+const DATA_DIR = process.env.RAILWAY_VOLUME_MOUNT_PATH || (fs.existsSync("/data") ? "/data" : path.join(__dirname, ".."));
+const STATE_FILE_PATH = path.join(DATA_DIR, "daily_greetings.json");
 
 // ==========================================
 // KHO CÂU CHÚC BUỔI SÁNG (7:00 GIỜ VN)
@@ -64,7 +66,8 @@ const NIGHT_MESSAGES = [
     "Chúc các <@&1206357280937873489> ngủ ngon nhé! Hẹn gặp lại hội chị em xinh đẹp vào 7h sáng mai ☀️💤"
 ];
 
-// Đọc / ghi trạng thái ngày để chống gửi trùng khi bot restart
+let isGreetingBoss = false;
+
 function readState() {
     try {
         if (fs.existsSync(STATE_FILE_PATH)) {
@@ -90,9 +93,8 @@ function writeState(state) {
     }
 }
 
-// Lấy thông tin ngày giờ theo múi giờ Việt Nam (UTC+7), hỗ trợ dịch chuyển offsetMs
-function getVietnamTimeInfo(offsetMs = 0) {
-    const targetDate = new Date(Date.now() + offsetMs);
+function getVietnamTimeInfo(offsetMs = 0, baseTimestamp = Date.now()) {
+    const targetDate = new Date(baseTimestamp + offsetMs);
     const formatter = new Intl.DateTimeFormat("en-CA", {
         timeZone: "Asia/Ho_Chi_Minh",
         year: "numeric",
@@ -119,7 +121,6 @@ function getVietnamTimeInfo(offsetMs = 0) {
     };
 }
 
-// Chọn ngẫu nhiên 1 câu và tránh trùng câu ngay ngày hôm trước
 function pickRandomDifferent(list, lastIndex) {
     if (list.length <= 1) return { text: list[0], index: 0 };
     let idx = Math.floor(Math.random() * list.length);
@@ -137,7 +138,6 @@ function startDailyGreetingScheduler(client) {
         const { dateKey, hour, minute } = getVietnamTimeInfo(0);
         const state = readState();
 
-        // 7:00 sáng giờ Việt Nam
         if (hour === 7 && minute <= 2 && state.lastMorningDate !== dateKey) {
             const channel = await client.channels.fetch(GENERAL_CHAT_CHANNEL_ID).catch(() => null);
             if (channel && channel.isTextBased()) {
@@ -153,7 +153,6 @@ function startDailyGreetingScheduler(client) {
             }
         }
 
-        // 23:00 tối giờ Việt Nam
         if (hour === 23 && minute <= 2 && state.lastNightDate !== dateKey) {
             const channel = await client.channels.fetch(GENERAL_CHAT_CHANNEL_ID).catch(() => null);
             if (channel && channel.isTextBased()) {
@@ -181,33 +180,48 @@ async function handleBossFirstMessage(message) {
     if (!message.guild || message.author.bot) return false;
     if (message.author.id !== BOSS_USER_ID) return false;
     if (message.channel.id !== GENERAL_CHAT_CHANNEL_ID) return false;
+    if (isGreetingBoss) return false;
 
-    // Giờ thực tế tại VN để phân loại 3 khung lời chào
     const { hour } = getVietnamTimeInfo(0);
-
-    // Lùi 2 tiếng để 00:00 -> 01:59 sáng vẫn tính chung chu kỳ ngày hôm trước (chống chào 2 lần xuyên đêm)
     const { dateKey: bossCycleKey } = getVietnamTimeInfo(-2 * 60 * 60 * 1000);
 
     const state = readState();
     const recordedKey = state.lastBossCycleKey || state.lastBossGreetDate || "";
 
-    // Chu kỳ hôm nay đã chào rồi thì bỏ qua
     if (recordedKey === bossCycleKey) return false;
 
-    // Lưu trạng thái trước khi gửi để chống chào đúp nếu gửi 2 tin liên tiếp
-    state.lastBossCycleKey = bossCycleKey;
-    writeState(state);
-
-    let greetingText = "";
-    if (hour >= 18 && hour < 23) {
-        greetingText = `Chúc đại ca <@${BOSS_USER_ID}> buổi tối vui vẻ`;
-    } else if (hour >= 23 || hour < 2) {
-        greetingText = `Đại ca <@${BOSS_USER_ID}> chưa ngủ hả đại ca`;
-    } else {
-        greetingText = `Em chào đại ca <@${BOSS_USER_ID}>, chúc đại ca một ngày tốt lành 😘`;
-    }
-
+    isGreetingBoss = true;
     try {
+        // Lớp bảo vệ kép: Kiểm tra 25 tin nhắn gần nhất trong kênh xem bot đã chào đại ca trong chu kỳ này chưa
+        const recentMessages = await message.channel.messages.fetch({ limit: 25 }).catch(() => null);
+        if (recentMessages) {
+            const alreadyGreetedInChat = recentMessages.some(msg => {
+                if (msg.author?.id !== message.client.user.id) return false;
+                if (!msg.content.includes(`<@${BOSS_USER_ID}>`)) return false;
+                if (!msg.content.includes("đại ca")) return false;
+                const msgCycle = getVietnamTimeInfo(-2 * 60 * 60 * 1000, msg.createdTimestamp).dateKey;
+                return msgCycle === bossCycleKey;
+            });
+
+            if (alreadyGreetedInChat) {
+                state.lastBossCycleKey = bossCycleKey;
+                writeState(state);
+                return false;
+            }
+        }
+
+        state.lastBossCycleKey = bossCycleKey;
+        writeState(state);
+
+        let greetingText = "";
+        if (hour >= 18 && hour < 23) {
+            greetingText = `Chúc đại ca <@${BOSS_USER_ID}> buổi tối vui vẻ`;
+        } else if (hour >= 23 || hour < 2) {
+            greetingText = `Đại ca <@${BOSS_USER_ID}> chưa ngủ hả đại ca`;
+        } else {
+            greetingText = `Em chào đại ca <@${BOSS_USER_ID}>, chúc đại ca một ngày tốt lành 😘`;
+        }
+
         await message.reply({
             content: greetingText,
             allowedMentions: {
@@ -219,6 +233,8 @@ async function handleBossFirstMessage(message) {
     } catch (err) {
         console.error("❌ Lỗi chào đại ca:", err);
         return false;
+    } finally {
+        isGreetingBoss = false;
     }
 }
 
