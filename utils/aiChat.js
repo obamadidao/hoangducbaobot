@@ -5,14 +5,12 @@ const { getUserLevelProfile, getRequiredExpForNextLevel } = require("./levelMana
 const MEMORY_CHANNEL_ID = "1581430224048885942"; // Kênh ẩn lưu trí nhớ & văn hóa server
 const BOSS_ID = "678183931274854410";            // ID Đại ca
 
-// Đường dẫn file quỹ server để AI tự đọc dữ liệu donate/quỹ
 const DATA_DIR = process.env.RAILWAY_VOLUME_MOUNT_PATH || (fs.existsSync("/data") ? "/data" : path.join(__dirname, ".."));
 const FUND_FILE_PATH = path.join(DATA_DIR, "server_fund.json");
 
-// Bộ nhớ đệm trên RAM giúp phản hồi tức thì 0ms
-let longTermMemories = []; // Các dòng kiến thức nạp từ kênh ẩn 1581430224048885942
+let longTermMemories = [];
 let isMemoryLoaded = false;
-const userCooldowns = new Map(); // Chống spam API (3 giây/người)
+const userCooldowns = new Map();
 
 // 1. Nạp toàn bộ trí nhớ từ kênh ẩn Discord vào RAM
 async function syncMemoriesFromChannel(client) {
@@ -29,7 +27,6 @@ async function syncMemoriesFromChannel(client) {
             .filter(text => text.length > 0);
 
         isMemoryLoaded = true;
-        console.log(`🧠 Đã nạp ${longTermMemories.length} mục trí nhớ từ kênh ẩn!`);
     } catch (err) {
         console.error("⚠️ Lỗi nạp trí nhớ từ kênh ẩn:", err);
     }
@@ -60,7 +57,6 @@ async function saveNewMemory(client, noteText) {
 function buildLiveServerDataContext(guild, targetUserIds) {
     const lines = [];
 
-    // Đọc dữ liệu Level & EXP từng người được nhắc tới
     for (const uid of targetUserIds) {
         const member = guild.members.cache.get(uid);
         const name = member?.displayName || member?.user?.globalName || uid;
@@ -69,14 +65,13 @@ function buildLiveServerDataContext(guild, targetUserIds) {
         const nextContribExp = getRequiredExpForNextLevel(p.contribLevel);
 
         lines.push(
-            `- Thành viên "${name}" (<@${uid}>): ` +
-            `Cấp Danh vọng Lv.${p.fameLevel} (${p.fameExp}/${nextFameExp} EXP, còn thiếu ${nextFameExp - p.fameExp} EXP lên cấp), ` +
-            `Cấp Cống hiến Lv.${p.contribLevel} (${p.contribExp}/${nextContribExp} EXP, còn thiếu ${nextContribExp - p.contribExp} EXP lên cấp), ` +
-            `Tổng donate: ${(p.totalDonatedVnd || 0).toLocaleString("vi-VN")} VNĐ.`
+            `- "${name}" (<@${uid}>): ` +
+            `Danh vọng Lv.${p.fameLevel} (${p.fameExp}/${nextFameExp} EXP, thiếu ${nextFameExp - p.fameExp} EXP lên cấp), ` +
+            `Cống hiến Lv.${p.contribLevel} (${p.contribExp}/${nextContribExp} EXP, thiếu ${nextContribExp - p.contribExp} EXP lên cấp), ` +
+            `Donate: ${(p.totalDonatedVnd || 0).toLocaleString("vi-VN")}đ.`
         );
     }
 
-    // Đọc dữ liệu Quỹ Server & Top Donate
     try {
         if (fs.existsSync(FUND_FILE_PATH)) {
             const fundData = JSON.parse(fs.readFileSync(FUND_FILE_PATH, "utf8"));
@@ -87,112 +82,98 @@ function buildLiveServerDataContext(guild, targetUserIds) {
                 .slice(0, 3)
                 .map(([uid, amt], idx) => {
                     const m = guild.members.cache.get(uid);
-                    const dName = m?.displayName || uid;
-                    return `#${idx + 1} ${dName} (${Number(amt).toLocaleString("vi-VN")}đ)`;
+                    return `#${idx + 1} ${m?.displayName || uid} (${Number(amt).toLocaleString("vi-VN")}đ)`;
                 });
 
-            lines.push(`- Tổng quỹ donate server đã nhận: ${totalFund.toLocaleString("vi-VN")} VNĐ.`);
-            if (top3.length > 0) {
-                lines.push(`- Top 3 mạnh thường quân: ${top3.join(", ")}.`);
-            }
+            lines.push(`- Tổng quỹ server: ${totalFund.toLocaleString("vi-VN")}đ.`);
+            if (top3.length > 0) lines.push(`- Top donate: ${top3.join(", ")}.`);
         }
     } catch (_) {}
 
     return lines.join("\n");
 }
 
-// 4. Hàm gọi Google Gemini API (Tự động dự phòng nhiều model + báo lỗi rõ ràng)
+// 4. Hàm gọi Gemini siêu tốc (tắt thinking mode + timeout 6s)
 async function askGemini(systemPrompt, userPrompt) {
     const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-        return "⚠️ Chưa gắn biến `GEMINI_API_KEY` trên Railway rồi đại ca ơi!";
-    }
+    if (!apiKey) return "⚠️ Chưa gắn `GEMINI_API_KEY` trên Railway rồi đại ca ơi!";
 
     const modelsToTry = [
-        "gemini-2.5-flash",
-        "gemini-2.0-flash",
-        "gemini-flash-latest"
+        { name: "gemini-2.5-flash", disableThinking: true },
+        { name: "gemini-2.0-flash", disableThinking: false },
+        { name: "gemini-flash-latest", disableThinking: false }
     ];
 
-    let lastError = "";
+    for (const model of modelsToTry) {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model.name}:generateContent?key=${apiKey}`;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 6000);
 
-    for (const modelName of modelsToTry) {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`;
+        const generationConfig = {
+            temperature: 0.85,
+            maxOutputTokens: 180
+        };
+        if (model.disableThinking) {
+            generationConfig.thinkingConfig = { thinkingBudget: 0 };
+        }
 
         try {
             const response = await fetch(url, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
+                signal: controller.signal,
                 body: JSON.stringify({
-                    systemInstruction: {
-                        parts: [{ text: systemPrompt }]
-                    },
-                    contents: [
-                        {
-                            role: "user",
-                            parts: [{ text: userPrompt }]
-                        }
-                    ],
-                    generationConfig: {
-                        temperature: 0.85,
-                        maxOutputTokens: 280
-                    }
+                    systemInstruction: { parts: [{ text: systemPrompt }] },
+                    contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+                    generationConfig
                 })
             });
+            clearTimeout(timeout);
 
             if (response.ok) {
                 const data = await response.json();
                 const replyText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
                 if (replyText) return replyText.trim();
-            } else {
-                const errText = await response.text().catch(() => "");
-                lastError = `Model ${modelName} lỗi ${response.status}: ${errText.slice(0, 120)}`;
-                console.error(`❌ ${lastError}`);
             }
-        } catch (err) {
-            lastError = `Lỗi mạng gọi ${modelName}: ${err.message}`;
-            console.error(`❌ ${lastError}`);
+        } catch (_) {
+            clearTimeout(timeout);
         }
     }
 
-    return `⚠️ Lỗi gọi Gemini API: \`${lastError || "Không nhận được phản hồi"}\``;
+    return null;
 }
 
 // 5. Bộ xử lý chính khi có người tag hoặc reply bot
 async function handleAiConversation(message, client) {
     if (!message.guild || message.author.bot || message.system) return false;
     if (message.channel.id === MEMORY_CHANNEL_ID) return false;
-
-    // Bỏ qua @everyone và @here
     if (message.mentions.everyone) return false;
 
     const isMentioned = message.mentions.users.has(client.user.id);
     let isReplyingToBot = false;
 
     if (message.reference?.messageId) {
-        const refMsg = await message.channel.messages.fetch(message.reference.messageId).catch(() => null);
+        const cachedRef = message.channel.messages.cache.get(message.reference.messageId);
+        const refMsg = cachedRef || await message.channel.messages.fetch(message.reference.messageId).catch(() => null);
         if (refMsg && refMsg.author?.id === client.user.id) {
             isReplyingToBot = true;
         }
     }
 
-    // Chỉ nói chuyện khi được tag trực tiếp hoặc reply vào tin của bot
     if (!isMentioned && !isReplyingToBot) return false;
 
-    // Kiểm tra cooldown 3 giây/người
+    // Cooldown 2 giây/người
     const now = Date.now();
     const lastUsed = userCooldowns.get(message.author.id) || 0;
-    if (now - lastUsed < 3000) return true;
+    if (now - lastUsed < 2000) return true;
     userCooldowns.set(message.author.id, now);
 
-    // Nạp trí nhớ lần đầu nếu chưa có trên RAM
     if (!isMemoryLoaded) {
         await syncMemoriesFromChannel(client);
     }
 
-    await message.channel.sendTyping().catch(() => {});
+    message.channel.sendTyping().catch(() => {});
 
-    // Làm sạch nội dung câu hỏi của người dùng
     const rawContent = message.content
         .replace(new RegExp(`<@!?${client.user.id}>`, "g"), "")
         .trim();
@@ -200,14 +181,13 @@ async function handleAiConversation(message, client) {
     const senderName = message.member?.displayName || message.author.globalName || message.author.username;
     const isBoss = message.author.id === BOSS_ID;
 
-    // Kiểm tra xem người dùng có đang dạy bot nhớ thông tin / cách nói chuyện mới không
+    // Lệnh dạy bot nhớ thông tin / cách nói chuyện mới
     const teachRegex = /^(học|nhớ|ghi nhớ|lưu)\s*(giúp|cho|nhé|đi|câu này|cách nói|thông tin)?[:\s-]*(.+)/i;
     const teachMatch = rawContent.match(teachRegex);
 
     if (teachMatch && teachMatch[3] && teachMatch[3].trim().length >= 4) {
         const thingToLearn = teachMatch[3].trim();
-        const memoryEntry = `[${senderName} dạy]: ${thingToLearn}`;
-        const saved = await saveNewMemory(client, memoryEntry);
+        const saved = await saveNewMemory(client, `[${senderName} dạy]: ${thingToLearn}`);
 
         if (saved) {
             const confirmReply = isBoss
@@ -218,22 +198,24 @@ async function handleAiConversation(message, client) {
         }
     }
 
-    // Lấy 12 tin nhắn gần nhất trong kênh để bắt đúng nhịp câu chuyện & vibe ngôn ngữ của server
-    const recentMsgs = await message.channel.messages.fetch({ limit: 12 }).catch(() => null);
-    const chatContextLines = recentMsgs
-        ? Array.from(recentMsgs.values())
-            .reverse()
-            .filter(m => m.id !== message.id && m.content)
-            .map(m => {
-                const authorLabel = m.author.id === client.user.id
-                    ? "Thầy (Bạn)"
-                    : (m.member?.displayName || m.author.username);
-                const cleanMsg = m.content.replace(new RegExp(`<@!?${client.user.id}>`, "g"), "@Thầy").slice(0, 180);
-                return `${authorLabel}: ${cleanMsg}`;
-            })
-        : [];
+    // Ưu tiên lấy 10 tin gần nhất từ RAM cache (0ms), chỉ fetch nếu cache ít hơn 4 tin
+    let recentCollection = message.channel.messages.cache.last(10);
+    if (!recentCollection || recentCollection.length < 4) {
+        const fetched = await message.channel.messages.fetch({ limit: 10 }).catch(() => null);
+        recentCollection = fetched ? Array.from(fetched.values()).reverse() : [];
+    }
 
-    // Thu thập danh sách user liên quan (người hỏi + những người được tag trong câu) để tra dữ liệu thật
+    const chatContextLines = recentCollection
+        .filter(m => m.id !== message.id && m.content)
+        .slice(-8)
+        .map(m => {
+            const authorLabel = m.author.id === client.user.id
+                ? "Thầy (Bạn)"
+                : (m.member?.displayName || m.author.username);
+            const cleanMsg = m.content.replace(new RegExp(`<@!?${client.user.id}>`, "g"), "@Thầy").slice(0, 150);
+            return `${authorLabel}: ${cleanMsg}`;
+        });
+
     const targetUserIds = new Set([message.author.id]);
     message.mentions.users.forEach((u, id) => {
         if (id !== client.user.id && !u.bot) targetUserIds.add(id);
@@ -241,31 +223,30 @@ async function handleAiConversation(message, client) {
 
     const liveDataContext = buildLiveServerDataContext(message.guild, targetUserIds);
     const memoryContext = longTermMemories.length > 0
-        ? longTermMemories.slice(-60).join("\n")
+        ? longTermMemories.slice(-50).join("\n")
         : "(Chưa có ghi chú riêng nào)";
 
     const systemPrompt = `
 Bạn là "Thầy" — một thành viên Gen Z trẻ trung, hài hước, lầy lội nhẹ nhàng trong server Discord "${message.guild.name}".
-PHONG CÁCH NÓI CHUYỆN BẮT BUỘC:
-- Trò chuyện tự nhiên như một người bạn trẻ trên Discord: ngắn gọn (1 đến 3 câu), dùng ngôn ngữ teen/game thủ Việt Nam đời thường (ví dụ: bro, ông, bà, đỉnh nóc, keo lì, suy, vãi, đc, ko, nha, nhé...), biết quăng miếng bắt trend tự nhiên.
-- TUYỆT ĐỐI KHÔNG nói giọng robot trợ lý AI ("Tôi có thể giúp gì cho bạn", "Dưới đây là thông tin...", "Là một AI..."), không liệt kê gạch đầu dòng dài dòng.
-- Riêng khi người nhắn là Đại ca (ID ${BOSS_ID}): xưng "em", gọi "đại ca" lễ phép nhưng vẫn thân thiết, gần gũi. Với thành viên khác thì xưng "tôi" hoặc "thầy" tùy ngữ cảnh.
-- Nếu người dùng hỏi thông tin cấp độ, EXP, donate, quỹ server: hãy lấy CHÍNH XÁC con số từ mục [DỮ LIỆU HỆ THỐNG THẬT] bên dưới để trả lời theo giọng tự nhiên. Không tự bịa số liệu.
-- Tận dụng các thông tin và câu cửa miệng trong [TRÍ NHỚ & VĂN HÓA SERVER ĐÃ HỌC] để nói chuyện đúng chất anh em trong server.
+QUY TẮC:
+- Trả lời cực kỳ ngắn gọn (1-2 câu), tự nhiên như chat Discord đời thường (bro, ông, bà, đỉnh nóc, keo lì, suy, vãi, đc, ko...), biết quăng miếng bắt trend.
+- TUYỆT ĐỐI KHÔNG nói giọng robot AI, không liệt kê gạch đầu dòng.
+- Nếu người nhắn là Đại ca (ID ${BOSS_ID}): xưng "em", gọi "đại ca" lễ phép nhưng thân thiết. Thành viên khác thì xưng "tôi" hoặc "thầy".
+- Hỏi về cấp độ, EXP, donate, quỹ server thì trả lời ĐÚNG số liệu từ [DỮ LIỆU HỆ THỐNG].
 
-[TRÍ NHỚ & VĂN HÓA SERVER ĐÃ HỌC]:
+[TRÍ NHỚ & VĂN HÓA SERVER]:
 ${memoryContext}
 
-[DỮ LIỆU HỆ THỐNG THẬT HIỆN TẠI]:
+[DỮ LIỆU HỆ THỐNG]:
 ${liveDataContext}
 `.trim();
 
     const userPrompt = `
-[Bối cảnh chat gần đây tại kênh #${message.channel.name}]:
-${chatContextLines.length > 0 ? chatContextLines.join("\n") : "(Chưa có tin nhắn trước đó)"}
+[Chat gần đây #${message.channel.name}]:
+${chatContextLines.length > 0 ? chatContextLines.join("\n") : "(Trống)"}
 
-[Tin nhắn vừa gửi cho bạn]:
-${senderName}${isBoss ? " (ĐẠI CA CỦA SERVER)" : ""}: ${rawContent || "Tag gọi tên bạn"}
+[Tin nhắn mới]:
+${senderName}${isBoss ? " (ĐẠI CA)" : ""}: ${rawContent || "Tag gọi tên bạn"}
 `.trim();
 
     const aiResponse = await askGemini(systemPrompt, userPrompt);
