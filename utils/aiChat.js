@@ -94,15 +94,15 @@ function buildLiveServerDataContext(guild, targetUserIds) {
     return lines.join("\n");
 }
 
-// 4. Hàm gọi Gemini siêu tốc (ưu tiên 2.0-flash + khóa cứng model nhanh nhất)
+// 4. Hàm gọi Gemini siêu tốc (dùng model 2026 mới nhất + tắt thinking để nhả chữ tức thì)
 async function askGemini(systemPrompt, userPrompt) {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) return "⚠️ Chưa gắn `GEMINI_API_KEY` trên Railway rồi đại ca ơi!";
 
     const defaultModels = [
-        "gemini-2.0-flash",
-        "gemini-flash-latest",
-        "gemini-2.5-flash"
+        "gemini-4-hydrogen",
+        "gemini-flash-lite-latest",
+        "gemini-flash-latest"
     ];
 
     const modelsToTry = cachedFastModel
@@ -113,7 +113,7 @@ async function askGemini(systemPrompt, userPrompt) {
         const startTime = Date.now();
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`;
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 4500);
+        const timeout = setTimeout(() => controller.abort(), 8000);
 
         try {
             const response = await fetch(url, {
@@ -125,7 +125,8 @@ async function askGemini(systemPrompt, userPrompt) {
                     contents: [{ role: "user", parts: [{ text: userPrompt }] }],
                     generationConfig: {
                         temperature: 0.85,
-                        maxOutputTokens: 160
+                        maxOutputTokens: 160,
+                        thinkingConfig: { thinkingBudget: 0 }
                     }
                 })
             });
@@ -141,7 +142,7 @@ async function askGemini(systemPrompt, userPrompt) {
                 }
             } else {
                 const errText = await response.text().catch(() => "");
-                console.warn(`⚠️ ${modelName} lỗi ${response.status} (${Date.now() - startTime}ms): ${errText.slice(0, 100)}`);
+                console.warn(`⚠️ ${modelName} lỗi ${response.status} (${Date.now() - startTime}ms): ${errText.slice(0, 120)}`);
             }
         } catch (err) {
             clearTimeout(timeout);
@@ -181,7 +182,7 @@ async function handleAiConversation(message, client) {
         await syncMemoriesFromChannel(client);
     }
 
-    // Chạy hiệu ứng đang nhập song song (không await để tiết kiệm 200ms)
+    // Chạy hiệu ứng đang nhập song song (không await để tiết kiệm độ trễ)
     message.channel.sendTyping().catch(() => {});
 
     const rawContent = message.content
