@@ -94,26 +94,37 @@ function buildLiveServerDataContext(guild, targetUserIds) {
     return lines.join("\n");
 }
 
-// 4. Hàm gọi Gemini siêu tốc (dùng model 2026 mới nhất + tắt thinking để nhả chữ tức thì)
+// 4. Hàm gọi Gemini siêu tốc (ưu tiên Flash-Lite không thinking -> Flash tắt thinking -> 4-Hydrogen)
 async function askGemini(systemPrompt, userPrompt) {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) return "⚠️ Chưa gắn `GEMINI_API_KEY` trên Railway rồi đại ca ơi!";
 
     const defaultModels = [
-        "gemini-4-hydrogen",
-        "gemini-flash-lite-latest",
-        "gemini-flash-latest"
+        { name: "gemini-flash-lite-latest", useThinkingBudget: false },
+        { name: "gemini-flash-latest", useThinkingBudget: true },
+        { name: "gemini-4-hydrogen", useThinkingBudget: false }
     ];
 
     const modelsToTry = cachedFastModel
-        ? [cachedFastModel, ...defaultModels.filter(m => m !== cachedFastModel)]
+        ? [
+            defaultModels.find(m => m.name === cachedFastModel) || { name: cachedFastModel, useThinkingBudget: false },
+            ...defaultModels.filter(m => m.name !== cachedFastModel)
+          ]
         : defaultModels;
 
-    for (const modelName of modelsToTry) {
+    for (const model of modelsToTry) {
         const startTime = Date.now();
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`;
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model.name}:generateContent?key=${apiKey}`;
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 8000);
+        const timeout = setTimeout(() => controller.abort(), 6000);
+
+        const generationConfig = {
+            temperature: 0.85,
+            maxOutputTokens: 160
+        };
+        if (model.useThinkingBudget) {
+            generationConfig.thinkingConfig = { thinkingBudget: 0 };
+        }
 
         try {
             const response = await fetch(url, {
@@ -123,11 +134,7 @@ async function askGemini(systemPrompt, userPrompt) {
                 body: JSON.stringify({
                     systemInstruction: { parts: [{ text: systemPrompt }] },
                     contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-                    generationConfig: {
-                        temperature: 0.85,
-                        maxOutputTokens: 160,
-                        thinkingConfig: { thinkingBudget: 0 }
-                    }
+                    generationConfig
                 })
             });
             clearTimeout(timeout);
@@ -136,17 +143,17 @@ async function askGemini(systemPrompt, userPrompt) {
                 const data = await response.json();
                 const replyText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
                 if (replyText) {
-                    cachedFastModel = modelName;
-                    console.log(`⚡ AI phản hồi sau ${Date.now() - startTime}ms (${modelName})`);
+                    cachedFastModel = model.name;
+                    console.log(`⚡ AI phản hồi sau ${Date.now() - startTime}ms (${model.name})`);
                     return replyText.trim();
                 }
             } else {
                 const errText = await response.text().catch(() => "");
-                console.warn(`⚠️ ${modelName} lỗi ${response.status} (${Date.now() - startTime}ms): ${errText.slice(0, 120)}`);
+                console.warn(`⚠️ ${model.name} lỗi ${response.status} (${Date.now() - startTime}ms): ${errText.slice(0, 120)}`);
             }
         } catch (err) {
             clearTimeout(timeout);
-            console.warn(`⚠️ ${modelName} timeout/lỗi mạng (${Date.now() - startTime}ms): ${err.message}`);
+            console.warn(`⚠️ ${model.name} timeout/lỗi mạng (${Date.now() - startTime}ms): ${err.message}`);
         }
     }
 
