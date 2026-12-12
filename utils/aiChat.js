@@ -10,6 +10,7 @@ const FUND_FILE_PATH = path.join(DATA_DIR, "server_fund.json");
 
 let longTermMemories = [];
 let isMemoryLoaded = false;
+let cachedFastModel = null; // Khóa cứng model phản hồi nhanh nhất sau lần gọi đầu
 const userCooldowns = new Map();
 
 // 1. Nạp toàn bộ trí nhớ từ kênh ẩn Discord vào RAM
@@ -93,29 +94,26 @@ function buildLiveServerDataContext(guild, targetUserIds) {
     return lines.join("\n");
 }
 
-// 4. Hàm gọi Gemini siêu tốc (tắt thinking mode + timeout 6s)
+// 4. Hàm gọi Gemini siêu tốc (ưu tiên 2.0-flash + khóa cứng model nhanh nhất)
 async function askGemini(systemPrompt, userPrompt) {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) return "⚠️ Chưa gắn `GEMINI_API_KEY` trên Railway rồi đại ca ơi!";
 
-    const modelsToTry = [
-        { name: "gemini-2.5-flash", disableThinking: true },
-        { name: "gemini-2.0-flash", disableThinking: false },
-        { name: "gemini-flash-latest", disableThinking: false }
+    const defaultModels = [
+        "gemini-2.0-flash",
+        "gemini-flash-latest",
+        "gemini-2.5-flash"
     ];
 
-    for (const model of modelsToTry) {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model.name}:generateContent?key=${apiKey}`;
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 6000);
+    const modelsToTry = cachedFastModel
+        ? [cachedFastModel, ...defaultModels.filter(m => m !== cachedFastModel)]
+        : defaultModels;
 
-        const generationConfig = {
-            temperature: 0.85,
-            maxOutputTokens: 180
-        };
-        if (model.disableThinking) {
-            generationConfig.thinkingConfig = { thinkingBudget: 0 };
-        }
+    for (const modelName of modelsToTry) {
+        const startTime = Date.now();
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 4500);
 
         try {
             const response = await fetch(url, {
@@ -125,7 +123,10 @@ async function askGemini(systemPrompt, userPrompt) {
                 body: JSON.stringify({
                     systemInstruction: { parts: [{ text: systemPrompt }] },
                     contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-                    generationConfig
+                    generationConfig: {
+                        temperature: 0.85,
+                        maxOutputTokens: 160
+                    }
                 })
             });
             clearTimeout(timeout);
@@ -133,10 +134,18 @@ async function askGemini(systemPrompt, userPrompt) {
             if (response.ok) {
                 const data = await response.json();
                 const replyText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-                if (replyText) return replyText.trim();
+                if (replyText) {
+                    cachedFastModel = modelName;
+                    console.log(`⚡ AI phản hồi sau ${Date.now() - startTime}ms (${modelName})`);
+                    return replyText.trim();
+                }
+            } else {
+                const errText = await response.text().catch(() => "");
+                console.warn(`⚠️ ${modelName} lỗi ${response.status} (${Date.now() - startTime}ms): ${errText.slice(0, 100)}`);
             }
-        } catch (_) {
+        } catch (err) {
             clearTimeout(timeout);
+            console.warn(`⚠️ ${modelName} timeout/lỗi mạng (${Date.now() - startTime}ms): ${err.message}`);
         }
     }
 
@@ -162,16 +171,17 @@ async function handleAiConversation(message, client) {
 
     if (!isMentioned && !isReplyingToBot) return false;
 
-    // Cooldown 2 giây/người
+    // Cooldown 1.5 giây/người
     const now = Date.now();
     const lastUsed = userCooldowns.get(message.author.id) || 0;
-    if (now - lastUsed < 2000) return true;
+    if (now - lastUsed < 1500) return true;
     userCooldowns.set(message.author.id, now);
 
     if (!isMemoryLoaded) {
         await syncMemoriesFromChannel(client);
     }
 
+    // Chạy hiệu ứng đang nhập song song (không await để tiết kiệm 200ms)
     message.channel.sendTyping().catch(() => {});
 
     const rawContent = message.content
@@ -198,21 +208,21 @@ async function handleAiConversation(message, client) {
         }
     }
 
-    // Ưu tiên lấy 10 tin gần nhất từ RAM cache (0ms), chỉ fetch nếu cache ít hơn 4 tin
-    let recentCollection = message.channel.messages.cache.last(10);
-    if (!recentCollection || recentCollection.length < 4) {
-        const fetched = await message.channel.messages.fetch({ limit: 10 }).catch(() => null);
+    // Ưu tiên lấy 8 tin gần nhất từ RAM cache (0ms), chỉ gọi API fetch nếu cache trống
+    let recentCollection = message.channel.messages.cache.last(8);
+    if (!recentCollection || recentCollection.length < 2) {
+        const fetched = await message.channel.messages.fetch({ limit: 8 }).catch(() => null);
         recentCollection = fetched ? Array.from(fetched.values()).reverse() : [];
     }
 
     const chatContextLines = recentCollection
         .filter(m => m.id !== message.id && m.content)
-        .slice(-8)
+        .slice(-6)
         .map(m => {
             const authorLabel = m.author.id === client.user.id
                 ? "Thầy (Bạn)"
                 : (m.member?.displayName || m.author.username);
-            const cleanMsg = m.content.replace(new RegExp(`<@!?${client.user.id}>`, "g"), "@Thầy").slice(0, 150);
+            const cleanMsg = m.content.replace(new RegExp(`<@!?${client.user.id}>`, "g"), "@Thầy").slice(0, 140);
             return `${authorLabel}: ${cleanMsg}`;
         });
 
@@ -223,7 +233,7 @@ async function handleAiConversation(message, client) {
 
     const liveDataContext = buildLiveServerDataContext(message.guild, targetUserIds);
     const memoryContext = longTermMemories.length > 0
-        ? longTermMemories.slice(-50).join("\n")
+        ? longTermMemories.slice(-40).join("\n")
         : "(Chưa có ghi chú riêng nào)";
 
     const systemPrompt = `
