@@ -4,7 +4,6 @@ const { getUserLevelProfile, getRequiredExpForNextLevel } = require("./levelMana
 
 const MEMORY_CHANNEL_ID = "1581430224048885942"; // Kênh ẩn lưu trí nhớ & văn hóa server
 const BOSS_ID = "678183931274854410";            // ID Đại ca
-const GEMINI_MODEL = "gemini-4-hydrogen";
 
 // Đường dẫn file quỹ server để AI tự đọc dữ liệu donate/quỹ
 const DATA_DIR = process.env.RAILWAY_VOLUME_MOUNT_PATH || (fs.existsSync("/data") ? "/data" : path.join(__dirname, ".."));
@@ -102,44 +101,61 @@ function buildLiveServerDataContext(guild, targetUserIds) {
     return lines.join("\n");
 }
 
-// 4. Hàm gọi Google Gemini API
+// 4. Hàm gọi Google Gemini API (Tự động dự phòng nhiều model + báo lỗi rõ ràng)
 async function askGemini(systemPrompt, userPrompt) {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {
-        return "Ối, chưa gắn `GEMINI_API_KEY` trên Railway rồi bro ơi!";
+        return "⚠️ Chưa gắn biến `GEMINI_API_KEY` trên Railway rồi đại ca ơi!";
     }
 
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${apiKey}`;
+    const modelsToTry = [
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
+        "gemini-flash-latest"
+    ];
 
-    const response = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-            systemInstruction: {
-                parts: [{ text: systemPrompt }]
-            },
-            contents: [
-                {
-                    role: "user",
-                    parts: [{ text: userPrompt }]
-                }
-            ],
-            generationConfig: {
-                temperature: 0.85,
-                maxOutputTokens: 280
+    let lastError = "";
+
+    for (const modelName of modelsToTry) {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`;
+
+        try {
+            const response = await fetch(url, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    systemInstruction: {
+                        parts: [{ text: systemPrompt }]
+                    },
+                    contents: [
+                        {
+                            role: "user",
+                            parts: [{ text: userPrompt }]
+                        }
+                    ],
+                    generationConfig: {
+                        temperature: 0.85,
+                        maxOutputTokens: 280
+                    }
+                })
+            });
+
+            if (response.ok) {
+                const data = await response.json();
+                const replyText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+                if (replyText) return replyText.trim();
+            } else {
+                const errText = await response.text().catch(() => "");
+                lastError = `Model ${modelName} lỗi ${response.status}: ${errText.slice(0, 120)}`;
+                console.error(`❌ ${lastError}`);
             }
-        })
-    });
-
-    if (!response.ok) {
-        const errBody = await response.text().catch(() => "");
-        console.error(`❌ Lỗi Gemini API (${response.status}):`, errBody);
-        return null;
+        } catch (err) {
+            lastError = `Lỗi mạng gọi ${modelName}: ${err.message}`;
+            console.error(`❌ ${lastError}`);
+        }
     }
 
-    const data = await response.json();
-    const replyText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-    return replyText ? replyText.trim() : null;
+    return `⚠️ Lỗi gọi Gemini API: \`${lastError || "Không nhận được phản hồi"}\``;
 }
 
 // 5. Bộ xử lý chính khi có người tag hoặc reply bot
