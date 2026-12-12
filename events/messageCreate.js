@@ -3,6 +3,7 @@ const { handleStickyMessage } = require("../utils/stickyManager");
 const { handleBossFirstMessage } = require("../utils/dailyGreetings");
 const { trackMessageForFame, handleGuildBoostMessage } = require("../utils/levelManager");
 const { handleFundChannelMessage } = require("../utils/fundManager");
+const { handleAiConversation } = require("../utils/aiChat");
 
 const HOANG_DE_ROLE = "1206317832674086944";
 
@@ -26,12 +27,15 @@ module.exports = {
 
             // 3. Tích lũy tin nhắn cộng điểm Danh vọng (10 tin = +1 EXP)
             await trackMessageForFame(message);
+
+            // 4. AI Chatbot hội thoại & học văn hóa server khi được tag hoặc reply
+            await handleAiConversation(message, client);
         }
 
-        // 4. Giữ bảng QR Donate luôn nằm ở cuối kênh QR
+        // 5. Giữ bảng QR Donate luôn nằm ở cuối kênh QR
         handleFundChannelMessage(message, client);
 
-        // 5. Đẩy tin nhắn ghim xuống cuối kênh (bao gồm cả khi bot khác nhắn tin)
+        // 6. Đẩy tin nhắn ghim xuống cuối kênh (bao gồm cả khi bot khác nhắn tin)
         await handleStickyMessage(message, client);
     }
 };
