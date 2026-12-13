@@ -2,25 +2,23 @@ const fs = require("fs");
 const path = require("path");
 const { getUserLevelProfile, getRequiredExpForNextLevel } = require("./levelManager");
 
-const MEMORY_CHANNEL_ID = "1581430224048885942"; // Kiểm tra lại đúng ID kênh #luu-tai-nguyen-chat-bot
+const MEMORY_CHANNEL_ID = "1581430224048885942"; // Kênh #luu-tai-nguyen-chat-bot
 const BOSS_ID = "678183931274854410";            // ID Đại ca
 
 const DATA_DIR = process.env.RAILWAY_VOLUME_MOUNT_PATH || (fs.existsSync("/data") ? "/data" : path.join(__dirname, ".."));
 const FUND_FILE_PATH = path.join(DATA_DIR, "server_fund.json");
 
-let longTermMemories = [];
+let longTermMemories = [];   // Trí nhớ vĩnh viễn nạp từ kênh #luu-tai-nguyen-chat-bot
+let globalRecentChat = [];   // Trí nhớ ngắn hạn dùng chung xuyên suốt MỌI KÊNH trong server
 let isMemoryLoaded = false;
 let cachedFastModel = null;
 const userCooldowns = new Map();
 
-// 1. Nạp toàn bộ trí nhớ từ kênh ẩn Discord vào RAM
+// 1. Nạp toàn bộ trí nhớ vĩnh viễn từ kênh ẩn Discord vào RAM
 async function syncMemoriesFromChannel(client) {
     try {
         const channel = await client.channels.fetch(MEMORY_CHANNEL_ID).catch(() => null);
-        if (!channel || !channel.isTextBased()) {
-            console.warn(`⚠️ Không tìm thấy kênh trí nhớ ID: ${MEMORY_CHANNEL_ID}`);
-            return;
-        }
+        if (!channel || !channel.isTextBased()) return;
 
         const messages = await channel.messages.fetch({ limit: 100 }).catch(() => null);
         if (!messages) return;
@@ -37,22 +35,19 @@ async function syncMemoriesFromChannel(client) {
     }
 }
 
-// 2. Lưu một ký ức / quy tắc mới vào kênh ẩn Discord
+// 2. Lưu một ký ức / dữ liệu training mới vào kênh ẩn Discord
 async function saveNewMemory(client, noteText) {
     try {
-        const cleanNote = noteText.replace(/\s+/g, " ").trim().slice(0, 350);
+        const cleanNote = noteText.trim().slice(0, 1500);
         if (!cleanNote) return false;
 
         const channel = await client.channels.fetch(MEMORY_CHANNEL_ID).catch(() => null);
-        if (!channel || !channel.isTextBased()) {
-            console.error(`❌ Không thể gửi vào kênh trí nhớ ${MEMORY_CHANNEL_ID} (sai ID hoặc thiếu quyền)`);
-            return false;
-        }
+        if (!channel || !channel.isTextBased()) return false;
 
         await channel.send(cleanNote);
         longTermMemories.push(cleanNote);
-        if (longTermMemories.length > 120) {
-            longTermMemories = longTermMemories.slice(-120);
+        if (longTermMemories.length > 150) {
+            longTermMemories = longTermMemories.slice(-150);
         }
         return true;
     } catch (err) {
@@ -61,7 +56,37 @@ async function saveNewMemory(client, noteText) {
     }
 }
 
-// 3. Đọc dữ liệu thật từ hệ thống Level & Quỹ Server cho các user liên quan
+// Chuyển các <@ID> trong câu training thành "Tên (<@ID>)"
+function resolveMentionsForMemory(text, guild) {
+    return text.replace(/<@!?(\d+)>/g, (match, uid) => {
+        const member = guild.members.cache.get(uid);
+        const name = member?.displayName || member?.user?.globalName;
+        return name ? `${name} (<@${uid}>)` : match;
+    });
+}
+
+// Trích xuất nội dung cần training
+function extractTrainingContent(rawContent) {
+    const quotedMatch = rawContent.match(/^(?:lưu|train|training|nhớ|học|ghi\s*nhớ|nạp)\s*(?:data|dữ\s*liệu|thông\s*tin|này|giúp|cho)?\s*[:\-]?\s*["“]([\s\S]+?)["”]\s*$/i);
+    if (quotedMatch && quotedMatch[1]?.trim()) {
+        return quotedMatch[1].trim();
+    }
+
+    const prefixMatch = rawContent.match(/^(?:lưu|train|training|nhớ|học|ghi\s*nhớ|nạp)\s*(?:data|dữ\s*liệu|thông\s*tin\s*này|giúp|cho|nhé|đi|câu\s*này)?\s*[:\-]\s*([\s\S]+)$/i)
+        || rawContent.match(/^(?:lưu|train|training|nhớ|học|ghi\s*nhớ)\s+(?:giúp|cho|nhé|đi|câu\s*này|thông\s*tin)?\s*([\s\S]+)$/i);
+    if (prefixMatch && prefixMatch[1]?.trim().length >= 3) {
+        return prefixMatch[1].trim();
+    }
+
+    const suffixMatch = rawContent.match(/^([\s\S]+?)\s*(?:lưu\s*(?:thông\s*tin\s*này|data|này)?\s*(?:vào|lại)?\s*(?:đi|nhé|giúp)?|ghi\s*nhớ\s*(?:vào|lại)?\s*(?:đi|nhé)?)\s*[.!]?$/i);
+    if (suffixMatch && suffixMatch[1]?.trim().length >= 4) {
+        return suffixMatch[1].trim();
+    }
+
+    return null;
+}
+
+// 3. Đọc dữ liệu thật từ hệ thống Level & Quỹ Server
 function buildLiveServerDataContext(guild, targetUserIds) {
     const lines = [];
 
@@ -127,7 +152,7 @@ async function askGemini(systemPrompt, userPrompt) {
 
         const generationConfig = {
             temperature: 0.65,
-            maxOutputTokens: 75 // Giới hạn ngắn gọn để bot không bao giờ nói dài dòng
+            maxOutputTokens: 80
         };
         if (model.useThinkingBudget) {
             generationConfig.thinkingConfig = { thinkingBudget: 0 };
@@ -167,11 +192,19 @@ async function askGemini(systemPrompt, userPrompt) {
     return null;
 }
 
+// Ghi nhận 1 lượt hội thoại vào trí nhớ ngắn hạn toàn server (nhớ xuyên kênh)
+function pushGlobalChatHistory(channelName, speaker, text) {
+    globalRecentChat.push(`[#${channelName}] ${speaker}: ${text.slice(0, 150)}`);
+    if (globalRecentChat.length > 16) {
+        globalRecentChat = globalRecentChat.slice(-16);
+    }
+}
+
 // 5. Bộ xử lý chính
 async function handleAiConversation(message, client) {
     if (!message.guild || message.author.bot || message.system) return false;
 
-    // Nếu admin tự nhắn trực tiếp vào kênh #luu-tai-nguyen-chat-bot -> tự động nạp vào RAM ngay
+    // Nếu admin nhắn trực tiếp vào kênh #luu-tai-nguyen-chat-bot -> nạp ngay vào RAM
     if (message.channel.id === MEMORY_CHANNEL_ID) {
         const text = message.content.trim();
         if (text) longTermMemories.push(text);
@@ -198,6 +231,7 @@ async function handleAiConversation(message, client) {
     if (now - lastUsed < 1200) return true;
     userCooldowns.set(message.author.id, now);
 
+    // Luôn đồng bộ từ kênh tài nguyên nếu RAM chưa nạp
     if (!isMemoryLoaded) {
         await syncMemoriesFromChannel(client);
     }
@@ -211,40 +245,33 @@ async function handleAiConversation(message, client) {
     const senderName = message.member?.displayName || message.author.globalName || message.author.username;
     const isBoss = message.author.id === BOSS_ID;
 
-    // 1) Bắt lệnh dạy rõ ràng (nhớ / học / ghi nhớ / lưu...)
-    const explicitTeachRegex = /^(học|nhớ|ghi nhớ|lưu)\s*(giúp|cho|nhé|đi|câu này|cách nói|thông tin)?[:\s-]*(.+)/i;
-    const explicitMatch = rawContent.match(explicitTeachRegex);
-
-    if (explicitMatch && explicitMatch[3] && explicitMatch[3].trim().length >= 3) {
-        const thingToLearn = explicitMatch[3].trim();
-        const saved = await saveNewMemory(client, `[${senderName} (${message.author.id})]: ${thingToLearn}`);
+    // Kiểm tra lệnh Training / Lưu Data (vd: @Thầy lưu "nội dung")
+    const trainingData = extractTrainingContent(rawContent);
+    if (trainingData) {
+        const resolvedData = resolveMentionsForMemory(trainingData, message.guild);
+        const formattedEntry = `📦 **[DATA - ${senderName}]**: ${resolvedData}`;
+        const saved = await saveNewMemory(client, formattedEntry);
 
         const confirmReply = saved
-            ? (isBoss ? `Dạ rõ đại ca, em nhớ rồi ạ.` : `Okela, đã lưu vào não rồi nhé!`)
-            : `⚠️ Em chưa lưu được vào kênh trí nhớ (kiểm tra lại ID kênh \`${MEMORY_CHANNEL_ID}\` đại ca ơi).`;
+            ? (isBoss
+                ? `✅ Dạ rõ đại ca, đã lưu vào <#${MEMORY_CHANNEL_ID}>:\n> ${resolvedData}`
+                : `✅ Đã lưu vào kho dữ liệu:\n> ${resolvedData}`)
+            : `❌ Lỗi: Không ghi được vào kênh <#${MEMORY_CHANNEL_ID}> (kiểm tra quyền gửi tin của bot).`;
 
-        await message.reply({ content: confirmReply, allowedMentions: { repliedUser: false } }).catch(() => {});
+        await message.reply({ content: confirmReply.slice(0, 1900), allowedMentions: { repliedUser: false } }).catch(() => {});
         return true;
     }
 
-    // 2) Tự động lưu ngầm nếu Đại ca khai báo thông tin / quy tắc (vd: "tên tao là...", "gọi tao là...", "sau này...", "trả lời là...")
-    if (isBoss && !rawContent.includes("?") && rawContent.length >= 6) {
-        const autoFactRegex = /(tên (tao|tôi|anh|đại ca) là|gọi (tao|tôi|anh) là|sau này|từ nay|trả lời là|quy tắc|luật server)/i;
-        if (autoFactRegex.test(rawContent)) {
-            await saveNewMemory(client, `[Quy tắc / Thông tin từ Đại ca]: ${rawContent}`);
-        }
-    }
-
-    // Lấy 6 tin gần nhất từ RAM cache
-    let recentCollection = message.channel.messages.cache.last(6);
+    // Lấy 5 tin gần nhất tại kênh hiện tại
+    let recentCollection = message.channel.messages.cache.last(5);
     if (!recentCollection || recentCollection.length < 2) {
-        const fetched = await message.channel.messages.fetch({ limit: 6 }).catch(() => null);
+        const fetched = await message.channel.messages.fetch({ limit: 5 }).catch(() => null);
         recentCollection = fetched ? Array.from(fetched.values()).reverse() : [];
     }
 
-    const chatContextLines = recentCollection
+    const channelContextLines = recentCollection
         .filter(m => m.id !== message.id && m.content)
-        .slice(-5)
+        .slice(-4)
         .map(m => {
             const authorLabel = m.author.id === client.user.id
                 ? "Thầy (Bạn)"
@@ -260,28 +287,35 @@ async function handleAiConversation(message, client) {
 
     const liveDataContext = buildLiveServerDataContext(message.guild, targetUserIds);
     const memoryContext = longTermMemories.length > 0
-        ? longTermMemories.slice(-50).join("\n")
+        ? longTermMemories.slice(-60).join("\n")
+        : "(Trống)";
+    const crossChannelContext = globalRecentChat.length > 0
+        ? globalRecentChat.slice(-10).join("\n")
         : "(Trống)";
 
     const systemPrompt = `
 Bạn là "Thầy" trong server Discord "${message.guild.name}".
 QUY TẮC BẮT BUỘC:
 - Trả lời CỰC KỲ NGẮN GỌN, ĐỦ Ý trong 1 câu duy nhất (tối đa 15-20 từ).
-- CẤM nói dài dòng, CẤM thêm câu cảm thán thừa thãi phía sau (không dùng "đỉnh nóc kịch trần", "chốt đơn", "oách xà lách", "báo thủ"...).
+- CẤM nói dài dòng, CẤM thêm câu cảm thán thừa thãi phía sau.
 - Nói chuyện tự nhiên như bạn bè trên Discord, không giọng robot AI.
+- TUYỆT ĐỐI KHÔNG BAO GIỜ tự nhận là "đã lưu / đã cập nhật vào kênh tài nguyên" (việc lưu dữ liệu do hệ thống xử lý riêng; nếu người dùng muốn lưu thì nhắc họ dùng cú pháp: @Thầy lưu "nội dung").
 - Nếu người nhắn là Đại ca (ID ${BOSS_ID}): xưng "em", gọi "đại ca" lễ phép, ngắn gọn. Thành viên khác xưng "tôi" hoặc "thầy".
-- Luôn ưu tiên tuân thủ tuyệt đối thông tin trong [TRÍ NHỚ & QUY TẮC ĐÃ HỌC] và [DỮ LIỆU HỆ THỐNG].
+- Luôn ưu tiên tuân thủ tuyệt đối thông tin trong [TRÍ NHỚ VĨNH VIỄN], [HỘI THOẠI GẦN ĐÂY Ở CÁC KÊNH KHÁC] và [DỮ LIỆU HỆ THỐNG].
 
-[TRÍ NHỚ & QUY TẮC ĐÃ HỌC]:
+[TRÍ NHỚ VĨNH VIỄN (TỪ KÊNH TÀI NGUYÊN)]:
 ${memoryContext}
+
+[HỘI THOẠI GẦN ĐÂY Ở CÁC KÊNH KHÁC]:
+${crossChannelContext}
 
 [DỮ LIỆU HỆ THỐNG]:
 ${liveDataContext}
 `.trim();
 
     const userPrompt = `
-[Chat gần đây #${message.channel.name}]:
-${chatContextLines.length > 0 ? chatContextLines.join("\n") : "(Trống)"}
+[Chat tại kênh hiện tại #${message.channel.name}]:
+${channelContextLines.length > 0 ? channelContextLines.join("\n") : "(Trống)"}
 
 [Tin nhắn mới]:
 ${senderName}${isBoss ? " (ĐẠI CA)" : ""}: ${rawContent || "Tag gọi tên bạn"}
@@ -289,6 +323,10 @@ ${senderName}${isBoss ? " (ĐẠI CA)" : ""}: ${rawContent || "Tag gọi tên b�
 
     const aiResponse = await askGemini(systemPrompt, userPrompt);
     if (!aiResponse) return false;
+
+    // Lưu lại cả câu hỏi và câu trả lời vào trí nhớ xuyên kênh
+    pushGlobalChatHistory(message.channel.name, senderName, rawContent || "Tag gọi");
+    pushGlobalChatHistory(message.channel.name, "Thầy", aiResponse);
 
     await message.reply({
         content: aiResponse.slice(0, 1900),
