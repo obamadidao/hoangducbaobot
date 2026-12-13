@@ -7,9 +7,10 @@ const { initCronJobs } = require("../utils/cronJobs");
 const { startDailyGreetingScheduler } = require("../utils/dailyGreetings");
 const { startVoiceFameTracker } = require("../utils/levelManager");
 const { startFundWebhookServer, refreshFundStickyPanel } = require("../utils/fundManager");
+const { syncMemoriesFromChannel } = require("../utils/aiChat");
 
 module.exports = {
-    name: "ready",
+    name: "clientReady",
     once: true,
     async execute(client) {
         console.log(`✅ Bot hoangducbao online: ${client.user.tag}`);
@@ -65,10 +66,11 @@ module.exports = {
             console.error("❌ Lỗi đồng bộ tin nhắn ghim:", err);
         }
 
-        // --- 4. KHỞI CHẠY CRON JOBS, LỜI CHÚC, VOICE EXP & QUỸ DONATE QR ---
+        // --- 4. KHỞI CHẠY CRON JOBS, LỜI CHÚC, VOICE EXP, QUỸ DONATE & TRÍ NHỚ AI ---
         initCronJobs(client);
         startDailyGreetingScheduler(client);
         startVoiceFameTracker(client);
         await refreshFundStickyPanel(client, true);
+        await syncMemoriesFromChannel(client);
     }
 };

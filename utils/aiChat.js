@@ -1,15 +1,19 @@
 const fs = require("fs");
 const path = require("path");
+const { loadData, loadEventsData, formatBirthday } = require("./db");
 const { getUserLevelProfile, getRequiredExpForNextLevel } = require("./levelManager");
 
-const MEMORY_CHANNEL_ID = "1581430224048885942"; // Kênh #luu-tai-nguyen-chat-bot
-const BOSS_ID = "678183931274854410";            // ID Đại ca
+const MEMORY_CHANNEL_ID = "1581430224048885942";   // Kênh #luu-tai-nguyen-chat-bot
+const PROFILE_STORAGE_ID = "1517795059121262612";  // Kênh #profile-images-storage
+const BOSS_ID = "678183931274854410";              // ID Đại ca
 
 const DATA_DIR = process.env.RAILWAY_VOLUME_MOUNT_PATH || (fs.existsSync("/data") ? "/data" : path.join(__dirname, ".."));
 const FUND_FILE_PATH = path.join(DATA_DIR, "server_fund.json");
+const LEVELS_FILE_PATH = path.join(DATA_DIR, "user_levels.json");
+const ANTIRAID_FILE_PATH = path.join(__dirname, "..", "antiraid.json");
 
-let longTermMemories = [];   // Trí nhớ vĩnh viễn nạp từ kênh #luu-tai-nguyen-chat-bot
-let globalRecentChat = [];   // Trí nhớ ngắn hạn dùng chung xuyên suốt MỌI KÊNH trong server
+let longTermMemories = [];
+let globalRecentChat = [];
 let isMemoryLoaded = false;
 let cachedFastModel = null;
 const userCooldowns = new Map();
@@ -56,6 +60,58 @@ async function saveNewMemory(client, noteText) {
     }
 }
 
+// Làm mới link ảnh CDN Discord để không bao giờ bị lỗi ảnh hết hạn
+async function refreshSingleDiscordUrl(url) {
+    if (!url) return null;
+    if (!url.includes("cdn.discordapp.com/attachments/") && !url.includes("media.discordapp.net/attachments/")) {
+        return url;
+    }
+    const normalized = url.replace("media.discordapp.net/attachments/", "cdn.discordapp.com/attachments/");
+    try {
+        const response = await fetch("https://discord.com/api/v10/attachments/refresh-urls", {
+            method: "POST",
+            headers: { "Authorization": `Bot ${process.env.TOKEN}`, "Content-Type": "application/json" },
+            body: JSON.stringify({ attachment_urls: [normalized] })
+        });
+        if (response.ok) {
+            const json = await response.json();
+            return json?.refreshed_urls?.[0]?.refreshed || url;
+        }
+    } catch (_) {}
+    return url;
+}
+
+// Lấy link ảnh mới nhất của 1 user từ db.js hoặc trực tiếp từ kênh #profile-images-storage
+async function fetchUserProfilePhoto(guild, userId) {
+    // Nguồn 1: Đọc từ database hồ sơ (db.js)
+    try {
+        const profiles = loadData();
+        const p = profiles[userId];
+        if (p) {
+            const rawUrl = (Array.isArray(p.images) && p.images[0]) ? p.images[0] : p.image;
+            if (rawUrl) {
+                return await refreshSingleDiscordUrl(rawUrl);
+            }
+        }
+    } catch (_) {}
+
+    // Nguồn 2: Quét dự phòng trực tiếp trong kênh #profile-images-storage (1517795059121262612)
+    try {
+        const storageChan = await guild.channels.fetch(PROFILE_STORAGE_ID).catch(() => null);
+        if (storageChan && storageChan.isTextBased()) {
+            const msgs = await storageChan.messages.fetch({ limit: 100 }).catch(() => null);
+            if (msgs) {
+                const found = msgs.find(m => m.content.includes(`ID: ${userId}`) && m.attachments.size > 0);
+                if (found) {
+                    return found.attachments.first().url;
+                }
+            }
+        }
+    } catch (_) {}
+
+    return null;
+}
+
 // Chuyển các <@ID> trong câu training thành "Tên (<@ID>)"
 function resolveMentionsForMemory(text, guild) {
     return text.replace(/<@!?(\d+)>/g, (match, uid) => {
@@ -68,62 +124,100 @@ function resolveMentionsForMemory(text, guild) {
 // Trích xuất nội dung cần training
 function extractTrainingContent(rawContent) {
     const quotedMatch = rawContent.match(/^(?:lưu|train|training|nhớ|học|ghi\s*nhớ|nạp)\s*(?:data|dữ\s*liệu|thông\s*tin|này|giúp|cho)?\s*[:\-]?\s*["“]([\s\S]+?)["”]\s*$/i);
-    if (quotedMatch && quotedMatch[1]?.trim()) {
-        return quotedMatch[1].trim();
-    }
+    if (quotedMatch && quotedMatch[1]?.trim()) return quotedMatch[1].trim();
 
     const prefixMatch = rawContent.match(/^(?:lưu|train|training|nhớ|học|ghi\s*nhớ|nạp)\s*(?:data|dữ\s*liệu|thông\s*tin\s*này|giúp|cho|nhé|đi|câu\s*này)?\s*[:\-]\s*([\s\S]+)$/i)
         || rawContent.match(/^(?:lưu|train|training|nhớ|học|ghi\s*nhớ)\s+(?:giúp|cho|nhé|đi|câu\s*này|thông\s*tin)?\s*([\s\S]+)$/i);
-    if (prefixMatch && prefixMatch[1]?.trim().length >= 3) {
-        return prefixMatch[1].trim();
-    }
+    if (prefixMatch && prefixMatch[1]?.trim().length >= 3) return prefixMatch[1].trim();
 
     const suffixMatch = rawContent.match(/^([\s\S]+?)\s*(?:lưu\s*(?:thông\s*tin\s*này|data|này)?\s*(?:vào|lại)?\s*(?:đi|nhé|giúp)?|ghi\s*nhớ\s*(?:vào|lại)?\s*(?:đi|nhé)?)\s*[.!]?$/i);
-    if (suffixMatch && suffixMatch[1]?.trim().length >= 4) {
-        return suffixMatch[1].trim();
-    }
+    if (suffixMatch && suffixMatch[1]?.trim().length >= 4) return suffixMatch[1].trim();
 
     return null;
 }
 
-// 3. Đọc dữ liệu thật từ hệ thống Level & Quỹ Server
-function buildLiveServerDataContext(guild, targetUserIds) {
-    const lines = [];
+// 3. TỔNG HỢP TOÀN BỘ DỮ LIỆU SỐNG CỦA SERVER (Profile, Level, Donate, Quỹ, Sự kiện, AntiRaid)
+function buildFullServerKnowledge(guild, targetUserIds, queryText) {
+    const sections = [];
+    const lowerQuery = (queryText || "").toLowerCase();
 
+    // A. DỮ LIỆU CHI TIẾT NGƯỜI ĐANG HỎI & NGƯỜI ĐƯỢC TAG
+    const focusLines = [];
     for (const uid of targetUserIds) {
         const member = guild.members.cache.get(uid);
         const name = member?.displayName || member?.user?.globalName || uid;
         const p = getUserLevelProfile(uid);
-        const nextFameExp = getRequiredExpForNextLevel(p.fameLevel);
-        const nextContribExp = getRequiredExpForNextLevel(p.contribLevel);
-
-        lines.push(
-            `- "${name}" (<@${uid}>): ` +
-            `Danh vọng Lv.${p.fameLevel} (${p.fameExp}/${nextFameExp} EXP, thiếu ${nextFameExp - p.fameExp} EXP lên cấp), ` +
-            `Cống hiến Lv.${p.contribLevel} (${p.contribExp}/${nextContribExp} EXP, thiếu ${nextContribExp - p.contribExp} EXP lên cấp), ` +
-            `Donate: ${(p.totalDonatedVnd || 0).toLocaleString("vi-VN")}đ.`
+        const nextFame = getRequiredExpForNextLevel(p.fameLevel);
+        const nextContrib = getRequiredExpForNextLevel(p.contribLevel);
+        focusLines.push(
+            `- ${name} (ID:${uid}): Danh vọng Lv.${p.fameLevel} (${p.fameExp}/${nextFame}), ` +
+            `Cống hiến Lv.${p.contribLevel} (${p.contribExp}/${nextContrib}), Donate: ${(p.totalDonatedVnd || 0).toLocaleString("vi-VN")}đ.`
         );
     }
+    if (focusLines.length > 0) {
+        sections.push(`[NGƯỜI LIÊN QUAN TRỰC TIẾP]:\n${focusLines.join("\n")}`);
+    }
 
+    // B. HỒ SƠ SẢNH DANH VỌNG (db.js) — TÊN, QUÊ QUÁN, SỞ THÍCH, SINH NHẬT, TRẠNG THÁI ẢNH
+    try {
+        const profiles = loadData();
+        const profileEntries = Object.entries(profiles);
+        if (profileEntries.length > 0) {
+            const profileLines = profileEntries.map(([uid, info]) => {
+                const member = guild.members.cache.get(uid);
+                const discordName = member?.displayName || member?.user?.username || uid;
+                const imgCount = Array.isArray(info.images) ? info.images.length : (info.image ? 1 : 0);
+                const bday = (info.day && info.month) ? formatBirthday(info.day, info.month, info.year) : "Chưa rõ";
+                return `- ID:${uid} | Nick:${discordName} | Tên thật:${info.name || "?"} | Quê:${info.location || "?"} | Sở thích:${info.hobbies || "?"} | Sinh nhật:${bday} | Slogan:"${info.slogan || ""}" | Có ${imgCount} ảnh profile`;
+            });
+            sections.push(`[DANH SÁCH PROFILE SẢNH DANH VỌNG (${profileLines.length} người)]:\n${profileLines.join("\n")}`);
+        }
+    } catch (_) {}
+
+    // C. QUỸ SERVER & BẢNG XẾP HẠNG DONATE / LEVEL
     try {
         if (fs.existsSync(FUND_FILE_PATH)) {
             const fundData = JSON.parse(fs.readFileSync(FUND_FILE_PATH, "utf8"));
             const donors = fundData.donors || {};
-            const totalFund = Object.values(donors).reduce((sum, val) => sum + (Number(val) || 0), 0);
-            const top3 = Object.entries(donors)
+            const totalFund = Object.values(donors).reduce((s, v) => s + (Number(v) || 0), 0);
+            const topDonors = Object.entries(donors)
                 .sort(([, a], [, b]) => b - a)
-                .slice(0, 3)
+                .slice(0, 5)
                 .map(([uid, amt], idx) => {
                     const m = guild.members.cache.get(uid);
-                    return `#${idx + 1} ${m?.displayName || uid} (${Number(amt).toLocaleString("vi-VN")}đ)`;
+                    return `#${idx + 1} ${m?.displayName || uid} (ID:${uid} - ${Number(amt).toLocaleString("vi-VN")}đ)`;
                 });
+            sections.push(`[QUỸ & TOP DONATE]: Tổng quỹ: ${totalFund.toLocaleString("vi-VN")}đ. Top: ${topDonors.join(", ") || "Chưa có"}.`);
+        }
 
-            lines.push(`- Tổng quỹ server: ${totalFund.toLocaleString("vi-VN")}đ.`);
-            if (top3.length > 0) lines.push(`- Top donate: ${top3.join(", ")}.`);
+        if (fs.existsSync(LEVELS_FILE_PATH)) {
+            const allLevels = JSON.parse(fs.readFileSync(LEVELS_FILE_PATH, "utf8"));
+            const topFame = Object.entries(allLevels)
+                .sort(([, a], [, b]) => (b.fameLevel - a.fameLevel) || (b.fameExp - a.fameExp))
+                .slice(0, 3)
+                .map(([uid, d], i) => `#${i + 1} ${guild.members.cache.get(uid)?.displayName || uid} (ID:${uid}, Lv.${d.fameLevel})`);
+            const topContrib = Object.entries(allLevels)
+                .sort(([, a], [, b]) => (b.contribLevel - a.contribLevel) || (b.contribExp - a.contribExp))
+                .slice(0, 3)
+                .map(([uid, d], i) => `#${i + 1} ${guild.members.cache.get(uid)?.displayName || uid} (ID:${uid}, Lv.${d.contribLevel})`);
+            sections.push(`[TOP LEVEL]: Danh vọng: ${topFame.join(", ")} | Cống hiến: ${topContrib.join(", ")}.`);
         }
     } catch (_) {}
 
-    return lines.join("\n");
+    // D. SỰ KIỆN SERVER & THỐNG KÊ ANTI-RAID
+    try {
+        const events = loadEventsData();
+        const eventList = Object.values(events).map(e => `${e.name} (${e.day}/${e.month})`);
+        if (eventList.length > 0) {
+            sections.push(`[SỰ KIỆN SERVER]: ${eventList.join(", ")}.`);
+        }
+        if (fs.existsSync(ANTIRAID_FILE_PATH)) {
+            const raidStats = JSON.parse(fs.readFileSync(ANTIRAID_FILE_PATH, "utf8"));
+            sections.push(`[AN NINH]: Đã ban tổng cộng ${raidStats.totalBanned || 0} tài khoản raid/spam.`);
+        }
+    } catch (_) {}
+
+    return sections.join("\n\n");
 }
 
 // 4. Hàm gọi Gemini siêu tốc
@@ -148,11 +242,11 @@ async function askGemini(systemPrompt, userPrompt) {
         const startTime = Date.now();
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${model.name}:generateContent?key=${apiKey}`;
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 6000);
+        const timeout = setTimeout(() => controller.abort(), 6500);
 
         const generationConfig = {
-            temperature: 0.65,
-            maxOutputTokens: 80
+            temperature: 0.55,
+            maxOutputTokens: 110
         };
         if (model.useThinkingBudget) {
             generationConfig.thinkingConfig = { thinkingBudget: 0 };
@@ -192,7 +286,6 @@ async function askGemini(systemPrompt, userPrompt) {
     return null;
 }
 
-// Ghi nhận 1 lượt hội thoại vào trí nhớ ngắn hạn toàn server (nhớ xuyên kênh)
 function pushGlobalChatHistory(channelName, speaker, text) {
     globalRecentChat.push(`[#${channelName}] ${speaker}: ${text.slice(0, 150)}`);
     if (globalRecentChat.length > 16) {
@@ -204,7 +297,7 @@ function pushGlobalChatHistory(channelName, speaker, text) {
 async function handleAiConversation(message, client) {
     if (!message.guild || message.author.bot || message.system) return false;
 
-    // Nếu admin nhắn trực tiếp vào kênh #luu-tai-nguyen-chat-bot -> nạp ngay vào RAM
+    // Nếu nhắn trực tiếp vào kênh #luu-tai-nguyen-chat-bot -> nạp ngay vào RAM
     if (message.channel.id === MEMORY_CHANNEL_ID) {
         const text = message.content.trim();
         if (text) longTermMemories.push(text);
@@ -231,7 +324,6 @@ async function handleAiConversation(message, client) {
     if (now - lastUsed < 1200) return true;
     userCooldowns.set(message.author.id, now);
 
-    // Luôn đồng bộ từ kênh tài nguyên nếu RAM chưa nạp
     if (!isMemoryLoaded) {
         await syncMemoriesFromChannel(client);
     }
@@ -245,7 +337,7 @@ async function handleAiConversation(message, client) {
     const senderName = message.member?.displayName || message.author.globalName || message.author.username;
     const isBoss = message.author.id === BOSS_ID;
 
-    // Kiểm tra lệnh Training / Lưu Data (vd: @Thầy lưu "nội dung")
+    // Lệnh Training / Lưu Data (vd: @Thầy lưu "nội dung")
     const trainingData = extractTrainingContent(rawContent);
     if (trainingData) {
         const resolvedData = resolveMentionsForMemory(trainingData, message.guild);
@@ -256,22 +348,22 @@ async function handleAiConversation(message, client) {
             ? (isBoss
                 ? `✅ Dạ rõ đại ca, đã lưu vào <#${MEMORY_CHANNEL_ID}>:\n> ${resolvedData}`
                 : `✅ Đã lưu vào kho dữ liệu:\n> ${resolvedData}`)
-            : `❌ Lỗi: Không ghi được vào kênh <#${MEMORY_CHANNEL_ID}> (kiểm tra quyền gửi tin của bot).`;
+            : `❌ Lỗi: Không ghi được vào kênh <#${MEMORY_CHANNEL_ID}>.`;
 
         await message.reply({ content: confirmReply.slice(0, 1900), allowedMentions: { repliedUser: false } }).catch(() => {});
         return true;
     }
 
-    // Lấy 5 tin gần nhất tại kênh hiện tại
-    let recentCollection = message.channel.messages.cache.last(5);
+    // Lấy 6 tin gần nhất tại kênh hiện tại
+    let recentCollection = message.channel.messages.cache.last(6);
     if (!recentCollection || recentCollection.length < 2) {
-        const fetched = await message.channel.messages.fetch({ limit: 5 }).catch(() => null);
+        const fetched = await message.channel.messages.fetch({ limit: 6 }).catch(() => null);
         recentCollection = fetched ? Array.from(fetched.values()).reverse() : [];
     }
 
     const channelContextLines = recentCollection
         .filter(m => m.id !== message.id && m.content)
-        .slice(-4)
+        .slice(-5)
         .map(m => {
             const authorLabel = m.author.id === client.user.id
                 ? "Thầy (Bạn)"
@@ -285,7 +377,7 @@ async function handleAiConversation(message, client) {
         if (id !== client.user.id && !u.bot) targetUserIds.add(id);
     });
 
-    const liveDataContext = buildLiveServerDataContext(message.guild, targetUserIds);
+    const fullKnowledge = buildFullServerKnowledge(message.guild, targetUserIds, rawContent);
     const memoryContext = longTermMemories.length > 0
         ? longTermMemories.slice(-60).join("\n")
         : "(Trống)";
@@ -294,23 +386,21 @@ async function handleAiConversation(message, client) {
         : "(Trống)";
 
     const systemPrompt = `
-Bạn là "Thầy" trong server Discord "${message.guild.name}".
+Bạn là "Thầy" — trợ lý AI thông minh của server Discord "${message.guild.name}".
 QUY TẮC BẮT BUỘC:
-- Trả lời CỰC KỲ NGẮN GỌN, ĐỦ Ý trong 1 câu duy nhất (tối đa 15-20 từ).
-- CẤM nói dài dòng, CẤM thêm câu cảm thán thừa thãi phía sau.
-- Nói chuyện tự nhiên như bạn bè trên Discord, không giọng robot AI.
-- TUYỆT ĐỐI KHÔNG BAO GIỜ tự nhận là "đã lưu / đã cập nhật vào kênh tài nguyên" (việc lưu dữ liệu do hệ thống xử lý riêng; nếu người dùng muốn lưu thì nhắc họ dùng cú pháp: @Thầy lưu "nội dung").
-- Nếu người nhắn là Đại ca (ID ${BOSS_ID}): xưng "em", gọi "đại ca" lễ phép, ngắn gọn. Thành viên khác xưng "tôi" hoặc "thầy".
-- Luôn ưu tiên tuân thủ tuyệt đối thông tin trong [TRÍ NHỚ VĨNH VIỄN], [HỘI THOẠI GẦN ĐÂY Ở CÁC KÊNH KHÁC] và [DỮ LIỆU HỆ THỐNG].
+- Trả lời CỰC KỲ NGẮN GỌN, ĐỦ Ý trong 1 câu duy nhất (tối đa 15-22 từ). CẤM thêm câu cảm thán thừa.
+- Nói chuyện tự nhiên như người thật trên Discord, không giọng robot AI.
+- Nếu người nhắn là Đại ca (ID ${BOSS_ID}): xưng "em", gọi "đại ca" lễ phép. Thành viên khác xưng "tôi" hoặc "thầy".
+- TUYỆT ĐỐI KHÔNG BAO GIỜ tự nhận là "đã lưu / đã cập nhật vào kênh tài nguyên".
+- TÍNH NĂNG XUẤT ẢNH PROFILE: Nếu người dùng hỏi xin ảnh / xem ảnh / mặt mũi của một thành viên (kể cả hỏi nối tiếp từ câu trước như "ảnh bạn top 1", "có ảnh bạn ấy không"), hãy tìm đúng người đó trong [DANH SÁCH PROFILE SẢNH DANH VỌNG] hoặc [QUỸ & TOP DONATE], và chèn duy nhất thẻ [[SEND_PHOTO:USER_ID]] ở cuối câu trả lời (thay USER_ID bằng dãy số ID thật của người đó). Nếu người đó không có ảnh profile thì báo ngắn gọn là chưa có ảnh.
 
-[TRÍ NHỚ VĨNH VIỄN (TỪ KÊNH TÀI NGUYÊN)]:
+[TRÍ NHỚ VĨNH VIỄN]:
 ${memoryContext}
 
 [HỘI THOẠI GẦN ĐÂY Ở CÁC KÊNH KHÁC]:
 ${crossChannelContext}
 
-[DỮ LIỆU HỆ THỐNG]:
-${liveDataContext}
+${fullKnowledge}
 `.trim();
 
     const userPrompt = `
@@ -324,14 +414,43 @@ ${senderName}${isBoss ? " (ĐẠI CA)" : ""}: ${rawContent || "Tag gọi tên b�
     const aiResponse = await askGemini(systemPrompt, userPrompt);
     if (!aiResponse) return false;
 
-    // Lưu lại cả câu hỏi và câu trả lời vào trí nhớ xuyên kênh
-    pushGlobalChatHistory(message.channel.name, senderName, rawContent || "Tag gọi");
-    pushGlobalChatHistory(message.channel.name, "Thầy", aiResponse);
+    // Kiểm tra xem AI có kích hoạt thẻ xuất ảnh [[SEND_PHOTO:ID]] không
+    let finalReplyText = aiResponse;
+    let photoAttachmentUrl = null;
+    const photoTagMatch = aiResponse.match(/\[\[SEND_PHOTO:(\d+)\]\]/);
 
-    await message.reply({
-        content: aiResponse.slice(0, 1900),
+    if (photoTagMatch) {
+        const targetPhotoUserId = photoTagMatch[1];
+        finalReplyText = aiResponse.replace(/\[\[SEND_PHOTO:\d+\]\]/g, "").trim();
+        photoAttachmentUrl = await fetchUserProfilePhoto(message.guild, targetPhotoUserId);
+
+        if (!photoAttachmentUrl) {
+            finalReplyText = isBoss
+                ? `Dạ đại ca, bạn này chưa cập nhật ảnh trong Sảnh danh vọng ạ.`
+                : `Bạn này chưa có ảnh trong Sảnh danh vọng nhé!`;
+        }
+    }
+
+    pushGlobalChatHistory(message.channel.name, senderName, rawContent || "Tag gọi");
+    pushGlobalChatHistory(message.channel.name, "Thầy", finalReplyText);
+
+    const replyPayload = {
+        content: finalReplyText.slice(0, 1900) || "Đây nhé!",
         allowedMentions: { repliedUser: false }
-    }).catch(() => {});
+    };
+    if (photoAttachmentUrl) {
+        replyPayload.files = [{ attachment: photoAttachmentUrl, name: "profile.png" }];
+    }
+
+    await message.reply(replyPayload).catch(async () => {
+        // Dự phòng nếu Discord từ chối gửi file đính kèm trực tiếp -> gửi kèm link ảnh
+        if (photoAttachmentUrl) {
+            await message.reply({
+                content: `${finalReplyText}\n${photoAttachmentUrl}`.slice(0, 1900),
+                allowedMentions: { repliedUser: false }
+            }).catch(() => {});
+        }
+    });
 
     return true;
 }
