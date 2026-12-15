@@ -6,14 +6,15 @@ const { getUserLevelProfile, getRequiredExpForNextLevel } = require("./levelMana
 // ==========================================
 // CẤU HÌNH ID KÊNH, ROLE & ĐẠI CA
 // ==========================================
-const TRAINING_CHANNEL_ID = "1206324618517020732"; // Kênh training (#spam-lệnh-setting) -> hiện xác nhận lưu
-const MEMORY_CHANNEL_ID = "1581430224048885942";   // Kênh kho lưu trữ dữ liệu (#luu-tai-nguyen-chat-bot)
-const PROFILE_STORAGE_ID = "1517795059121262612";  // Kênh lưu ảnh profile
-const BOSS_ID = "678183931274854410";              // Đại ca
+const TRAINING_CHANNEL_ID = "1206324618517020732";     // Kênh training (#spam-lệnh-setting) -> hiện xác nhận lưu
+const MEMORY_CHANNEL_ID = "1581430224048885942";       // Kênh kho lưu trữ dữ liệu (#luu-tai-nguyen-chat-bot)
+const PROFILE_STORAGE_ID = "1517795059121262612";      // Kênh lưu ảnh profile
+const GENERAL_CHAT_CHANNEL_ID = "1206335749864296560"; // Kênh Chat chung
+const BOSS_ID = "678183931274854410";                  // Đại ca
 
-const HOANG_DE_ROLE_ID = "1206317832674086944";    // Role Hoàng Đế (Admin tối cao)
-const MY_NU_ROLE_ID = "1206357280937873489";       // Role @Mỹ nữ -> xưng tớ - cậu
-const NAM_NHAN_ROLE_ID = "1206358143202885683";    // Role @Nam nhân -> xưng thầy - trò
+const HOANG_DE_ROLE_ID = "1206317832674086944";        // Role Hoàng Đế (Admin tối cao)
+const MY_NU_ROLE_ID = "1206357280937873489";           // Role @Mỹ nữ -> xưng tớ - cậu
+const NAM_NHAN_ROLE_ID = "1206358143202885683";        // Role @Nam nhân -> xưng thầy - trò
 
 const DATA_DIR = process.env.RAILWAY_VOLUME_MOUNT_PATH || (fs.existsSync("/data") ? "/data" : path.join(__dirname, ".."));
 const FUND_FILE_PATH = path.join(DATA_DIR, "server_fund.json");
@@ -28,6 +29,7 @@ const userCooldowns = new Map();
 const voiceLockMap = new Map();
 let lastAmbientChimeAt = 0;
 
+// Tiếng lóng đặc trưng của server + bộ đếm tự học thêm từ chat thật
 const DEFAULT_SLANGS = [
     "phệt",
     "leng ka leng keng",
@@ -105,14 +107,17 @@ function extractTrainingContent(rawContent) {
     const modIntentCheck = /(khóa\s*mõm|cấm\s*chat|cấm\s*ngôn|mở\s*mõm|gỡ\s*cấm|timeout|unban|gỡ\s*ban|đuổi.*voice|sút.*voice|đá.*voice|cấm.*voice|kick|tiễn.*ra\s*đảo)/i;
     if (modIntentCheck.test(rawContent)) return null;
 
+    // 1. Cú pháp ngoặc kép: @Thầy lưu "nội dung"
     const quotedMatch = rawContent.match(/^(?:lưu|train|training|nhớ|học|ghi\s*nhớ|nạp)\s*(?:data|dữ\s*liệu|thông\s*tin|này|giúp|cho|là)?\s*[:\-]?\s*["“]([\s\S]+?)["”]\s*$/i);
     if (quotedMatch && quotedMatch[1]?.trim()) return quotedMatch[1].trim();
 
+    // 2. Cú pháp bắt đầu bằng từ khóa: @Thầy nhớ là... / @Thầy lưu: ... (tránh nhầm câu hỏi có dấu ?)
     const prefixMatch = rawContent.match(/^(?:lưu|train|training|nhớ|học|ghi\s*nhớ|nạp)\s*(?:là|data|dữ\s*liệu|thông\s*tin\s*này|giúp|cho|nhé|đi|câu\s*này)?\s*[:\-]?\s*([\s\S]+)$/i);
     if (prefixMatch && prefixMatch[1]?.trim().length >= 4 && !prefixMatch[1].includes("?")) {
         return prefixMatch[1].trim();
     }
 
+    // 3. Từ khóa đặt cuối câu: @Thầy ... lưu lại đi
     const suffixMatch = rawContent.match(/^([\s\S]+?)\s*(?:lưu\s*(?:thông\s*tin\s*này|data|này)?\s*(?:vào|lại)?\s*(?:đi|nhé|giúp)?|ghi\s*nhớ\s*(?:vào|lại)?\s*(?:đi|nhé)?)\s*[.!]?$/i);
     if (suffixMatch && suffixMatch[1]?.trim().length >= 4 && !suffixMatch[1].includes("?")) {
         return suffixMatch[1].trim();
@@ -471,12 +476,14 @@ async function askGemini(systemPrompt, userPrompt) {
 async function handleAiConversation(message, client) {
     if (!message.guild || message.author.bot || message.system) return false;
 
+    // Nếu nhắn trực tiếp vào kênh kho lưu trữ (1581430224048885942) -> nạp ngay vào RAM
     if (message.channel.id === MEMORY_CHANNEL_ID) {
         const text = message.content.trim();
         if (text) longTermMemories.push(text);
         return false;
     }
 
+    // Âm thầm quan sát văn hóa & tiếng lóng ở mọi kênh (trừ kênh training)
     if (message.channel.id !== TRAINING_CHANNEL_ID) {
         observeServerCulture(message);
     }
@@ -494,15 +501,16 @@ async function handleAiConversation(message, client) {
         }
     }
 
-    const lowerText = message.content.toLowerCase();
-    const hasServerSlang = DEFAULT_SLANGS.some(s => lowerText.includes(s));
+    // Thỉnh thoảng (5%) tự chêm 1 câu ngắn ở kênh Chat chung (1206335749864296560) nếu hợp ngữ cảnh / quy tắc đã train
+    const isGeneralChat = message.channel.id === GENERAL_CHAT_CHANNEL_ID;
+    const isValidChatMsg = message.content.trim().length >= 4 && !message.content.startsWith("/");
     const isAmbientChime =
-        message.channel.id !== TRAINING_CHANNEL_ID &&
+        isGeneralChat &&
         !isMentioned &&
         !isReplyingToBot &&
-        hasServerSlang &&
+        isValidChatMsg &&
         (Date.now() - lastAmbientChimeAt > 10 * 60 * 1000) &&
-        Math.random() < 0.06;
+        Math.random() < 0.05;
 
     if (!isMentioned && !isReplyingToBot && !isAmbientChime) return false;
 
@@ -541,12 +549,14 @@ async function handleAiConversation(message, client) {
             const saved = await saveNewMemory(client, formattedEntry);
 
             if (saved) {
+                // Tại kênh training (1206324618517020732) -> hiện xác nhận đã lưu rõ ràng
                 if (isTrainingChannel) {
                     const trainingReply = `✅ Đã lưu vào kho dữ liệu:\n> ${resolvedData}`;
                     await message.reply({ content: trainingReply.slice(0, 1900), allowedMentions: { repliedUser: false } }).catch(() => {});
                     return true;
                 }
 
+                // Tại các kênh chat bình thường khác -> nhắn tự nhiên như người thật, không hiện khung hệ thống
                 let naturalAck = "ok nhớ rồi";
                 if (isBoss) {
                     const bossReplies = ["dạ rõ đại ca", "ok đại ca em nhớ rồi", "dạ nắm được rồi đại ca"];
@@ -638,7 +648,7 @@ ${fullKnowledge}
 `.trim();
 
     const userPrompt = isAmbientChime
-        ? `[Tự động hóng chuyện trong #${message.channel.name}]: ${senderName} vừa nhắn "${rawContent}". Hãy buông 1 câu bình luận siêu ngắn (2-7 từ) bắt nhịp theo vibe server.`
+        ? `[Tự động hóng chuyện ngẫu nhiên trong #${message.channel.name}]: ${senderName} vừa nhắn "${rawContent}". Hãy buông 1 câu bình luận siêu ngắn (2-7 từ) bắt nhịp theo vibe/quy tắc đã train (vd: "Chưa được khôn" nếu hợp ngữ cảnh).`
         : `[Chat #${message.channel.name}]:\n${channelContextLines.join("\n") || "(Trống)"}\n\n[Tin nhắn mới từ ${senderName}${isBoss ? " (ĐẠI CA)" : isHoangDe ? " (HOÀNG ĐẾ)" : isMyNu ? " (MỸ NỮ)" : isNamNhan ? " (NAM NHÂN)" : ""}]: ${rawContent || "Tag gọi tên"}`;
 
     const aiResponse = await askGemini(systemPrompt, userPrompt);
