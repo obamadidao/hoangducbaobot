@@ -29,7 +29,6 @@ const userCooldowns = new Map();
 const voiceLockMap = new Map();
 let lastAmbientChimeAt = 0;
 
-// Tiếng lóng đặc trưng của server + bộ đếm tự học thêm từ chat thật
 const DEFAULT_SLANGS = [
     "phệt",
     "leng ka leng keng",
@@ -102,22 +101,30 @@ function resolveMentionsForMemory(text, guild) {
     });
 }
 
+// Tự nhận diện khi Admin Hoàng Đế yêu cầu đổi cách xưng hô riêng (vd: "gọi tao là anh hai", "từ giờ gọi tôi là chủ tịch")
+function extractAdminNicknameRule(rawContent, isHoangDe) {
+    if (!isHoangDe) return null;
+    if (rawContent.includes("?")) return null;
+
+    const match = rawContent.match(/^(?:từ\s*(?:nay|giờ)\s*)?(?:hãy\s*)?(?:gọi\s*(?:tao|tôi|anh|chị|mình)\s*là|xưng\s*hô\s*(?:với\s*(?:tao|tôi))?\s*là)\s*["“]?([^"”\n]{1,40})["”]?\s*(?:nhé|nha|đi|nhá)?[.!]?$/i);
+    if (match && match[1]?.trim()) {
+        return match[1].trim();
+    }
+    return null;
+}
+
 function extractTrainingContent(rawContent) {
-    // Bỏ qua nếu câu này đang ra lệnh xử lý vi phạm (khóa mõm, cấm chat, ban, kick, đuổi voice...)
     const modIntentCheck = /(khóa\s*mõm|cấm\s*chat|cấm\s*ngôn|mở\s*mõm|gỡ\s*cấm|timeout|unban|gỡ\s*ban|đuổi.*voice|sút.*voice|đá.*voice|cấm.*voice|kick|tiễn.*ra\s*đảo)/i;
     if (modIntentCheck.test(rawContent)) return null;
 
-    // 1. Cú pháp ngoặc kép: @Thầy lưu "nội dung"
     const quotedMatch = rawContent.match(/^(?:lưu|train|training|nhớ|học|ghi\s*nhớ|nạp)\s*(?:data|dữ\s*liệu|thông\s*tin|này|giúp|cho|là)?\s*[:\-]?\s*["“]([\s\S]+?)["”]\s*$/i);
     if (quotedMatch && quotedMatch[1]?.trim()) return quotedMatch[1].trim();
 
-    // 2. Cú pháp bắt đầu bằng từ khóa: @Thầy nhớ là... / @Thầy lưu: ... (tránh nhầm câu hỏi có dấu ?)
     const prefixMatch = rawContent.match(/^(?:lưu|train|training|nhớ|học|ghi\s*nhớ|nạp)\s*(?:là|data|dữ\s*liệu|thông\s*tin\s*này|giúp|cho|nhé|đi|câu\s*này)?\s*[:\-]?\s*([\s\S]+)$/i);
     if (prefixMatch && prefixMatch[1]?.trim().length >= 4 && !prefixMatch[1].includes("?")) {
         return prefixMatch[1].trim();
     }
 
-    // 3. Từ khóa đặt cuối câu: @Thầy ... lưu lại đi
     const suffixMatch = rawContent.match(/^([\s\S]+?)\s*(?:lưu\s*(?:thông\s*tin\s*này|data|này)?\s*(?:vào|lại)?\s*(?:đi|nhé|giúp)?|ghi\s*nhớ\s*(?:vào|lại)?\s*(?:đi|nhé)?)\s*[.!]?$/i);
     if (suffixMatch && suffixMatch[1]?.trim().length >= 4 && !suffixMatch[1].includes("?")) {
         return suffixMatch[1].trim();
@@ -476,14 +483,12 @@ async function askGemini(systemPrompt, userPrompt) {
 async function handleAiConversation(message, client) {
     if (!message.guild || message.author.bot || message.system) return false;
 
-    // Nếu nhắn trực tiếp vào kênh kho lưu trữ (1581430224048885942) -> nạp ngay vào RAM
     if (message.channel.id === MEMORY_CHANNEL_ID) {
         const text = message.content.trim();
         if (text) longTermMemories.push(text);
         return false;
     }
 
-    // Âm thầm quan sát văn hóa & tiếng lóng ở mọi kênh (trừ kênh training)
     if (message.channel.id !== TRAINING_CHANNEL_ID) {
         observeServerCulture(message);
     }
@@ -501,7 +506,6 @@ async function handleAiConversation(message, client) {
         }
     }
 
-    // Thỉnh thoảng (5%) tự chêm 1 câu ngắn ở kênh Chat chung (1206335749864296560) nếu hợp ngữ cảnh / quy tắc đã train
     const isGeneralChat = message.channel.id === GENERAL_CHAT_CHANNEL_ID;
     const isValidChatMsg = message.content.trim().length >= 4 && !message.content.startsWith("/");
     const isAmbientChime =
@@ -540,27 +544,44 @@ async function handleAiConversation(message, client) {
     const isNamNhan = Boolean(message.member?.roles?.cache?.has(NAM_NHAN_ROLE_ID));
     const isTrainingChannel = message.channel.id === TRAINING_CHANNEL_ID;
 
-    // 1) XỬ LÝ LƯU DỮ LIỆU VÀO KÊNH 1581430224048885942
+    // 1A) XỬ LÝ KHI ADMIN HOÀNG ĐẾ YÊU CẦU ĐỔI CÁCH XƯNG HÔ / BIỆT DANH RIÊNG
+    if (!isAmbientChime && isHoangDe) {
+        const customTitle = extractAdminNicknameRule(rawContent, isHoangDe);
+        if (customTitle) {
+            const ruleEntry = `👑 **[XƯNG HÔ ADMIN - ID:${message.author.id}]**: Khi nói chuyện với ${senderName} (<@${message.author.id}>), bắt buộc gọi họ là "${customTitle}" theo yêu cầu riêng của họ.`;
+            const saved = await saveNewMemory(client, ruleEntry);
+            if (saved) {
+                const ack = isBoss
+                    ? `dạ rõ ${customTitle}, em nhớ rồi`
+                    : `ok ${customTitle}, em nhớ rồi`;
+                await message.reply({ content: ack, allowedMentions: { repliedUser: false } }).catch(() => {});
+                return true;
+            }
+        }
+    }
+
+    // 1B) XỬ LÝ LƯU DỮ LIỆU VÀO KÊNH 1581430224048885942
     if (!isAmbientChime) {
         const trainingData = extractTrainingContent(rawContent);
         if (trainingData) {
             const resolvedData = resolveMentionsForMemory(trainingData, message.guild);
-            const formattedEntry = `📦 **[DATA - ${senderName}]**: ${resolvedData}`;
+            const formattedEntry = `📦 **[DATA - ${senderName} (ID:${message.author.id})]**: ${resolvedData}`;
             const saved = await saveNewMemory(client, formattedEntry);
 
             if (saved) {
-                // Tại kênh training (1206324618517020732) -> hiện xác nhận đã lưu rõ ràng
                 if (isTrainingChannel) {
                     const trainingReply = `✅ Đã lưu vào kho dữ liệu:\n> ${resolvedData}`;
                     await message.reply({ content: trainingReply.slice(0, 1900), allowedMentions: { repliedUser: false } }).catch(() => {});
                     return true;
                 }
 
-                // Tại các kênh chat bình thường khác -> nhắn tự nhiên như người thật, không hiện khung hệ thống
                 let naturalAck = "ok nhớ rồi";
                 if (isBoss) {
                     const bossReplies = ["dạ rõ đại ca", "ok đại ca em nhớ rồi", "dạ nắm được rồi đại ca"];
                     naturalAck = bossReplies[Math.floor(Math.random() * bossReplies.length)];
+                } else if (isHoangDe) {
+                    const adminReplies = ["ok sếp, em nhớ rồi", "rồi sếp ơi, nắm được", "dạ ok sếp"];
+                    naturalAck = adminReplies[Math.floor(Math.random() * adminReplies.length)];
                 } else if (isMyNu) {
                     const girlReplies = ["okela tớ nhớ rồi nha", "rồi cậu ơi, tớ nắm được rồi", "ok tớ ghi nhận nha"];
                     naturalAck = girlReplies[Math.floor(Math.random() * girlReplies.length)];
@@ -578,10 +599,12 @@ async function handleAiConversation(message, client) {
         }
     }
 
-    // 2) QUY TẮC XƯNG HÔ RIÊNG THEO ROLE & ĐẠI CA
+    // 2) QUY TẮC XƯNG HÔ RIÊNG THEO ROLE & ĐẠI CA (ƯU TIÊN YÊU CẦU RIÊNG CỦA ADMIN)
     let personaRule = `Xưng "tôi" hoặc "thầy", gọi người nhắn là "ông", "bà" hoặc "bro" cực kỳ thoải mái như bạn bè cùng server.`;
     if (isBoss) {
-        personaRule = `Người nhắn là ĐẠI CA (chủ server). Bắt buộc xưng "em", gọi "đại ca" (gọn gàng, thân thiết, không rườm rà).`;
+        personaRule = `Người nhắn là ĐẠI CA (ID:${BOSS_ID}). Mặc định xưng "em", gọi "đại ca" (gọn gàng, thân thiết, CẤM gọi bro). Nếu Đại ca có quy định gọi kiểu khác trong [TRÍ NHỚ TRAINING] hoặc vừa yêu cầu trong chat thì gọi đúng theo ý Đại ca.`;
+    } else if (isHoangDe) {
+        personaRule = `Người nhắn là ADMIN HOÀNG ĐẾ (ID:${message.author.id}). Mặc định xưng "em", gọi "sếp" (ngắn gọn, nể trọng, CẤM TUYỆT ĐỐI gọi bro/ông/bà/trò). ĐẶC BIỆT: Nếu trong [TRÍ NHỚ TRAINING] hoặc cuộc trò chuyện này họ yêu cầu gọi bằng tên/danh xưng khác (ví dụ "anh hai", "chủ tịch"...), BẮT BUỘC nghe theo và gọi đúng danh xưng đó.`;
     } else if (isMyNu) {
         personaRule = `Người nhắn có role @Mỹ nữ. Bắt buộc xưng "tớ", gọi người nhắn là "cậu" (tự nhiên, dễ thương, ngắn gọn).`;
     } else if (isNamNhan) {
@@ -631,7 +654,7 @@ async function handleAiConversation(message, client) {
 Bạn là "Thầy" — một thành viên Gen Z thực thụ trong server Discord "${message.guild.name}", KHÔNG phải trợ lý ảo AI.
 CÁCH NHẮN TIN (BẮT BUỘC):
 - Nhắn CỰC NGẮN như người thật gõ phím trên Discord (thường chỉ 2-12 từ, có thể cộc lốc, bỏ chủ ngữ khi thoải mái).
-- CẤM TIỆT kính ngữ sến súa ("Dạ thưa ngài", "ạ", "vâng ạ"). Chỉ lễ phép gọn gàng khi nói với Đại ca.
+- CẤM TIỆT kính ngữ sến súa ("Dạ thưa ngài", "ạ", "vâng ạ"). Chỉ lễ phép gọn gàng khi nói với Đại ca / Hoàng Đế.
 - ${personaRule}
 - Văn hóa & tiếng lóng quen thuộc của server: ${slangList}. Hãy dùng tự nhiên đúng ngữ cảnh.
 - Vibe cách nói chuyện của người đang nhắn: ${userVibeSamples}.
@@ -649,7 +672,7 @@ ${fullKnowledge}
 
     const userPrompt = isAmbientChime
         ? `[Tự động hóng chuyện ngẫu nhiên trong #${message.channel.name}]: ${senderName} vừa nhắn "${rawContent}". Hãy buông 1 câu bình luận siêu ngắn (2-7 từ) bắt nhịp theo vibe/quy tắc đã train (vd: "Chưa được khôn" nếu hợp ngữ cảnh).`
-        : `[Chat #${message.channel.name}]:\n${channelContextLines.join("\n") || "(Trống)"}\n\n[Tin nhắn mới từ ${senderName}${isBoss ? " (ĐẠI CA)" : isHoangDe ? " (HOÀNG ĐẾ)" : isMyNu ? " (MỸ NỮ)" : isNamNhan ? " (NAM NHÂN)" : ""}]: ${rawContent || "Tag gọi tên"}`;
+        : `[Chat #${message.channel.name}]:\n${channelContextLines.join("\n") || "(Trống)"}\n\n[Tin nhắn mới từ ${senderName} (ID:${message.author.id})${isBoss ? " (ĐẠI CA)" : isHoangDe ? " (HOÀNG ĐẾ)" : isMyNu ? " (MỸ NỮ)" : isNamNhan ? " (NAM NHÂN)" : ""}]: ${rawContent || "Tag gọi tên"}`;
 
     const aiResponse = await askGemini(systemPrompt, userPrompt);
     if (!aiResponse) return false;
