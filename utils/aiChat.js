@@ -56,10 +56,16 @@ function saveSlangStats(stats) {
 async function syncMemoriesFromChannel(client) {
     try {
         const channel = await client.channels.fetch(MEMORY_CHANNEL_ID).catch(() => null);
-        if (!channel || !channel.isTextBased()) return;
+        if (!channel || !channel.isTextBased()) {
+            isMemoryLoaded = true;
+            return;
+        }
 
         const messages = await channel.messages.fetch({ limit: 100 }).catch(() => null);
-        if (!messages) return;
+        if (!messages) {
+            isMemoryLoaded = true;
+            return;
+        }
 
         longTermMemories = Array.from(messages.values())
             .reverse()
@@ -69,6 +75,7 @@ async function syncMemoriesFromChannel(client) {
         isMemoryLoaded = true;
         console.log(`🧠 Đã nạp ${longTermMemories.length} mục trí nhớ từ #${channel.name}`);
     } catch (err) {
+        isMemoryLoaded = true;
         console.error("⚠️ Lỗi nạp trí nhớ:", err);
     }
 }
@@ -101,7 +108,7 @@ function resolveMentionsForMemory(text, guild) {
     });
 }
 
-// Tự nhận diện khi Admin Hoàng Đế yêu cầu đổi cách xưng hô riêng (vd: "gọi tao là anh hai", "từ giờ gọi tôi là chủ tịch")
+// Tự nhận diện khi Admin Hoàng Đế yêu cầu đổi cách xưng hô riêng
 function extractAdminNicknameRule(rawContent, isHoangDe) {
     if (!isHoangDe) return null;
     if (rawContent.includes("?")) return null;
@@ -410,7 +417,7 @@ async function executeAdminAction(guild, actionTag, executorMember) {
 }
 
 // ==========================================
-// 6. HÀM GỌI GEMINI SIÊU TỐC
+// 6. HÀM GỌI GEMINI SIÊU TỐC (CHỐNG 503 & MỞ KHÓA GEN Z)
 // ==========================================
 async function askGemini(systemPrompt, userPrompt) {
     const apiKey = process.env.GEMINI_API_KEY;
@@ -418,8 +425,10 @@ async function askGemini(systemPrompt, userPrompt) {
 
     const defaultModels = [
         { name: "gemini-flash-lite-latest", useThinkingBudget: false },
+        { name: "gemini-2.5-flash-lite", useThinkingBudget: false },
         { name: "gemini-flash-latest", useThinkingBudget: true },
-        { name: "gemini-4-hydrogen", useThinkingBudget: false }
+        { name: "gemini-2.5-flash", useThinkingBudget: true },
+        { name: "gemini-2.0-flash", useThinkingBudget: false }
     ];
 
     const modelsToTry = cachedFastModel
@@ -429,11 +438,18 @@ async function askGemini(systemPrompt, userPrompt) {
           ]
         : defaultModels;
 
+    const safetySettings = [
+        { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
+        { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
+        { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
+        { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" }
+    ];
+
     for (const model of modelsToTry) {
         const startTime = Date.now();
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${model.name}:generateContent?key=${apiKey}`;
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 6500);
+        const timeout = setTimeout(() => controller.abort(), 5000);
 
         const generationConfig = {
             temperature: 0.75,
@@ -451,6 +467,7 @@ async function askGemini(systemPrompt, userPrompt) {
                 body: JSON.stringify({
                     systemInstruction: { parts: [{ text: systemPrompt }] },
                     contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+                    safetySettings,
                     generationConfig
                 })
             });
@@ -466,7 +483,7 @@ async function askGemini(systemPrompt, userPrompt) {
                 }
             } else {
                 const errText = await response.text().catch(() => "");
-                console.warn(`⚠️ ${model.name} lỗi ${response.status} (${Date.now() - startTime}ms): ${errText.slice(0, 100)}`);
+                console.warn(`⚠️ ${model.name} lỗi ${response.status} (${Date.now() - startTime}ms): ${errText.slice(0, 90)}`);
             }
         } catch (err) {
             clearTimeout(timeout);
