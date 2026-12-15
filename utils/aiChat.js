@@ -3,22 +3,55 @@ const path = require("path");
 const { loadData, loadEventsData, formatBirthday } = require("./db");
 const { getUserLevelProfile, getRequiredExpForNextLevel } = require("./levelManager");
 
-const MEMORY_CHANNEL_ID = "1581430224048885942";   // Kênh #luu-tai-nguyen-chat-bot
-const PROFILE_STORAGE_ID = "1517795059121262612";  // Kênh #profile-images-storage
-const BOSS_ID = "678183931274854410";              // ID Đại ca
+// ==========================================
+// CẤU HÌNH ID KÊNH, ROLE & ĐẠI CA
+// ==========================================
+const TRAINING_CHANNEL_ID = "1206324618517020732"; // Kênh training (#spam-lệnh-setting) -> hiện xác nhận lưu
+const MEMORY_CHANNEL_ID = "1581430224048885942";   // Kênh kho lưu trữ dữ liệu (#luu-tai-nguyen-chat-bot)
+const PROFILE_STORAGE_ID = "1517795059121262612";  // Kênh lưu ảnh profile
+const BOSS_ID = "678183931274854410";              // Đại ca
+
+const HOANG_DE_ROLE_ID = "1206317832674086944";    // Role Hoàng Đế (Admin tối cao)
+const MY_NU_ROLE_ID = "1206357280937873489";       // Role @Mỹ nữ -> xưng tớ - cậu
+const NAM_NHAN_ROLE_ID = "1206358143202885683";    // Role @Nam nhân -> xưng thầy - trò
 
 const DATA_DIR = process.env.RAILWAY_VOLUME_MOUNT_PATH || (fs.existsSync("/data") ? "/data" : path.join(__dirname, ".."));
 const FUND_FILE_PATH = path.join(DATA_DIR, "server_fund.json");
 const LEVELS_FILE_PATH = path.join(DATA_DIR, "user_levels.json");
-const ANTIRAID_FILE_PATH = path.join(__dirname, "..", "antiraid.json");
+const SLANG_FILE_PATH = path.join(DATA_DIR, "server_slang.json");
 
 let longTermMemories = [];
 let globalRecentChat = [];
 let isMemoryLoaded = false;
 let cachedFastModel = null;
 const userCooldowns = new Map();
+const voiceLockMap = new Map();
+let lastAmbientChimeAt = 0;
 
-// 1. Nạp toàn bộ trí nhớ vĩnh viễn từ kênh ẩn Discord vào RAM
+const DEFAULT_SLANGS = [
+    "phệt",
+    "leng ka leng keng",
+    "chưa được khôn"
+];
+
+function loadSlangStats() {
+    try {
+        if (fs.existsSync(SLANG_FILE_PATH)) {
+            return JSON.parse(fs.readFileSync(SLANG_FILE_PATH, "utf8"));
+        }
+    } catch (_) {}
+    return { counts: {}, userVibes: {} };
+}
+
+function saveSlangStats(stats) {
+    try {
+        fs.writeFileSync(SLANG_FILE_PATH, JSON.stringify(stats, null, 2), "utf8");
+    } catch (_) {}
+}
+
+// ==========================================
+// 1. NẠP & GHI DỮ LIỆU VÀO KHO LƯU TRỮ (1581430224048885942)
+// ==========================================
 async function syncMemoriesFromChannel(client) {
     try {
         const channel = await client.channels.fetch(MEMORY_CHANNEL_ID).catch(() => null);
@@ -35,11 +68,10 @@ async function syncMemoriesFromChannel(client) {
         isMemoryLoaded = true;
         console.log(`🧠 Đã nạp ${longTermMemories.length} mục trí nhớ từ #${channel.name}`);
     } catch (err) {
-        console.error("⚠️ Lỗi nạp trí nhớ từ kênh ẩn:", err);
+        console.error("⚠️ Lỗi nạp trí nhớ:", err);
     }
 }
 
-// 2. Lưu một ký ức / dữ liệu training mới vào kênh ẩn Discord
 async function saveNewMemory(client, noteText) {
     try {
         const cleanNote = noteText.trim().slice(0, 1500);
@@ -50,17 +82,128 @@ async function saveNewMemory(client, noteText) {
 
         await channel.send(cleanNote);
         longTermMemories.push(cleanNote);
-        if (longTermMemories.length > 150) {
-            longTermMemories = longTermMemories.slice(-150);
+        if (longTermMemories.length > 180) {
+            longTermMemories = longTermMemories.slice(-180);
         }
         return true;
     } catch (err) {
-        console.error("❌ Lỗi lưu trí nhớ vào kênh ẩn:", err);
+        console.error("❌ Lỗi ghi kênh kho lưu trữ:", err);
         return false;
     }
 }
 
-// Làm mới link ảnh CDN Discord để không bao giờ bị lỗi ảnh hết hạn
+function resolveMentionsForMemory(text, guild) {
+    return text.replace(/<@!?(\d+)>/g, (match, uid) => {
+        const member = guild.members.cache.get(uid);
+        const name = member?.displayName || member?.user?.globalName;
+        return name ? `${name} (<@${uid}>)` : match;
+    });
+}
+
+function extractTrainingContent(rawContent) {
+    // Bỏ qua nếu câu này đang ra lệnh xử lý vi phạm (khóa mõm, cấm chat, ban, kick, đuổi voice...)
+    const modIntentCheck = /(khóa\s*mõm|cấm\s*chat|cấm\s*ngôn|mở\s*mõm|gỡ\s*cấm|timeout|unban|gỡ\s*ban|đuổi.*voice|sút.*voice|đá.*voice|cấm.*voice|kick|tiễn.*ra\s*đảo)/i;
+    if (modIntentCheck.test(rawContent)) return null;
+
+    const quotedMatch = rawContent.match(/^(?:lưu|train|training|nhớ|học|ghi\s*nhớ|nạp)\s*(?:data|dữ\s*liệu|thông\s*tin|này|giúp|cho|là)?\s*[:\-]?\s*["“]([\s\S]+?)["”]\s*$/i);
+    if (quotedMatch && quotedMatch[1]?.trim()) return quotedMatch[1].trim();
+
+    const prefixMatch = rawContent.match(/^(?:lưu|train|training|nhớ|học|ghi\s*nhớ|nạp)\s*(?:là|data|dữ\s*liệu|thông\s*tin\s*này|giúp|cho|nhé|đi|câu\s*này)?\s*[:\-]?\s*([\s\S]+)$/i);
+    if (prefixMatch && prefixMatch[1]?.trim().length >= 4 && !prefixMatch[1].includes("?")) {
+        return prefixMatch[1].trim();
+    }
+
+    const suffixMatch = rawContent.match(/^([\s\S]+?)\s*(?:lưu\s*(?:thông\s*tin\s*này|data|này)?\s*(?:vào|lại)?\s*(?:đi|nhé|giúp)?|ghi\s*nhớ\s*(?:vào|lại)?\s*(?:đi|nhé)?)\s*[.!]?$/i);
+    if (suffixMatch && suffixMatch[1]?.trim().length >= 4 && !suffixMatch[1].includes("?")) {
+        return suffixMatch[1].trim();
+    }
+
+    return null;
+}
+
+// ==========================================
+// 2. QUAN SÁT & HỌC VIBE / TIẾNG LÓNG TOÀN SERVER
+// ==========================================
+function observeServerCulture(message) {
+    if (!message.content || message.content.startsWith("/")) return;
+    const text = message.content.replace(/<@!?\d+>/g, "").trim();
+    if (text.length < 2 || text.length > 200) return;
+
+    const senderName = message.member?.displayName || message.author.username;
+    globalRecentChat.push(`[#${message.channel.name}] ${senderName}: ${text.slice(0, 120)}`);
+    if (globalRecentChat.length > 24) {
+        globalRecentChat = globalRecentChat.slice(-24);
+    }
+
+    const lower = text.toLowerCase();
+    const stats = loadSlangStats();
+    let changed = false;
+
+    for (const slang of DEFAULT_SLANGS) {
+        if (lower.includes(slang)) {
+            stats.counts[slang] = (stats.counts[slang] || 0) + 1;
+            changed = true;
+        }
+    }
+
+    if (text.split(/\s+/).length <= 4 && !text.includes("http") && !text.includes("?")) {
+        const cleanPhrase = lower.replace(/[.,!?~]+$/g, "").trim();
+        if (cleanPhrase.length >= 4 && cleanPhrase.length <= 28) {
+            stats.counts[cleanPhrase] = (stats.counts[cleanPhrase] || 0) + 1;
+            changed = true;
+        }
+    }
+
+    if (!stats.userVibes[message.author.id]) stats.userVibes[message.author.id] = [];
+    if (Math.random() < 0.25) {
+        stats.userVibes[message.author.id].push(text.slice(0, 60));
+        if (stats.userVibes[message.author.id].length > 5) {
+            stats.userVibes[message.author.id] = stats.userVibes[message.author.id].slice(-5);
+        }
+        changed = true;
+    }
+
+    if (changed) saveSlangStats(stats);
+}
+
+function getLearnedSlangSummary(targetUserId) {
+    const stats = loadSlangStats();
+    const popularPhrases = Object.entries(stats.counts || {})
+        .filter(([phrase, count]) => DEFAULT_SLANGS.includes(phrase) || count >= 3)
+        .sort(([, a], [, b]) => b - a)
+        .slice(0, 12)
+        .map(([phrase]) => `"${phrase}"`);
+
+    const allSlangs = Array.from(new Set([...DEFAULT_SLANGS.map(s => `"${s}"`), ...popularPhrases]));
+    const userSamples = stats.userVibes?.[targetUserId] || [];
+
+    return {
+        slangList: allSlangs.join(", "),
+        userVibeSamples: userSamples.length > 0 ? userSamples.join(" | ") : "Chưa rõ"
+    };
+}
+
+// ==========================================
+// 3. QUẢN LÝ KHÓA VOICE TẠM THỜI
+// ==========================================
+function handleVoiceLockEnforcement(oldState, newState) {
+    const member = newState.member;
+    if (!member || !newState.channelId) return;
+
+    const expireAt = voiceLockMap.get(member.id);
+    if (!expireAt) return;
+
+    if (Date.now() >= expireAt) {
+        voiceLockMap.delete(member.id);
+        return;
+    }
+
+    member.voice.disconnect("Bị Hoàng Đế cấm vào voice tạm thời").catch(() => {});
+}
+
+// ==========================================
+// 4. XUẤT ẢNH & DỮ LIỆU SỐNG TOÀN SERVER
+// ==========================================
 async function refreshSingleDiscordUrl(url) {
     if (!url) return null;
     if (!url.includes("cdn.discordapp.com/attachments/") && !url.includes("media.discordapp.net/attachments/")) {
@@ -81,30 +224,23 @@ async function refreshSingleDiscordUrl(url) {
     return url;
 }
 
-// Lấy link ảnh mới nhất của 1 user từ db.js hoặc trực tiếp từ kênh #profile-images-storage
 async function fetchUserProfilePhoto(guild, userId) {
-    // Nguồn 1: Đọc từ database hồ sơ (db.js)
     try {
         const profiles = loadData();
         const p = profiles[userId];
         if (p) {
             const rawUrl = (Array.isArray(p.images) && p.images[0]) ? p.images[0] : p.image;
-            if (rawUrl) {
-                return await refreshSingleDiscordUrl(rawUrl);
-            }
+            if (rawUrl) return await refreshSingleDiscordUrl(rawUrl);
         }
     } catch (_) {}
 
-    // Nguồn 2: Quét dự phòng trực tiếp trong kênh #profile-images-storage (1517795059121262612)
     try {
         const storageChan = await guild.channels.fetch(PROFILE_STORAGE_ID).catch(() => null);
         if (storageChan && storageChan.isTextBased()) {
             const msgs = await storageChan.messages.fetch({ limit: 100 }).catch(() => null);
             if (msgs) {
                 const found = msgs.find(m => m.content.includes(`ID: ${userId}`) && m.attachments.size > 0);
-                if (found) {
-                    return found.attachments.first().url;
-                }
+                if (found) return found.attachments.first().url;
             }
         }
     } catch (_) {}
@@ -112,36 +248,9 @@ async function fetchUserProfilePhoto(guild, userId) {
     return null;
 }
 
-// Chuyển các <@ID> trong câu training thành "Tên (<@ID>)"
-function resolveMentionsForMemory(text, guild) {
-    return text.replace(/<@!?(\d+)>/g, (match, uid) => {
-        const member = guild.members.cache.get(uid);
-        const name = member?.displayName || member?.user?.globalName;
-        return name ? `${name} (<@${uid}>)` : match;
-    });
-}
-
-// Trích xuất nội dung cần training
-function extractTrainingContent(rawContent) {
-    const quotedMatch = rawContent.match(/^(?:lưu|train|training|nhớ|học|ghi\s*nhớ|nạp)\s*(?:data|dữ\s*liệu|thông\s*tin|này|giúp|cho)?\s*[:\-]?\s*["“]([\s\S]+?)["”]\s*$/i);
-    if (quotedMatch && quotedMatch[1]?.trim()) return quotedMatch[1].trim();
-
-    const prefixMatch = rawContent.match(/^(?:lưu|train|training|nhớ|học|ghi\s*nhớ|nạp)\s*(?:data|dữ\s*liệu|thông\s*tin\s*này|giúp|cho|nhé|đi|câu\s*này)?\s*[:\-]\s*([\s\S]+)$/i)
-        || rawContent.match(/^(?:lưu|train|training|nhớ|học|ghi\s*nhớ)\s+(?:giúp|cho|nhé|đi|câu\s*này|thông\s*tin)?\s*([\s\S]+)$/i);
-    if (prefixMatch && prefixMatch[1]?.trim().length >= 3) return prefixMatch[1].trim();
-
-    const suffixMatch = rawContent.match(/^([\s\S]+?)\s*(?:lưu\s*(?:thông\s*tin\s*này|data|này)?\s*(?:vào|lại)?\s*(?:đi|nhé|giúp)?|ghi\s*nhớ\s*(?:vào|lại)?\s*(?:đi|nhé)?)\s*[.!]?$/i);
-    if (suffixMatch && suffixMatch[1]?.trim().length >= 4) return suffixMatch[1].trim();
-
-    return null;
-}
-
-// 3. TỔNG HỢP TOÀN BỘ DỮ LIỆU SỐNG CỦA SERVER (Profile, Level, Donate, Quỹ, Sự kiện, AntiRaid)
-function buildFullServerKnowledge(guild, targetUserIds, queryText) {
+function buildFullServerKnowledge(guild, targetUserIds) {
     const sections = [];
-    const lowerQuery = (queryText || "").toLowerCase();
 
-    // A. DỮ LIỆU CHI TIẾT NGƯỜI ĐANG HỎI & NGƯỜI ĐƯỢC TAG
     const focusLines = [];
     for (const uid of targetUserIds) {
         const member = guild.members.cache.get(uid);
@@ -154,11 +263,8 @@ function buildFullServerKnowledge(guild, targetUserIds, queryText) {
             `Cống hiến Lv.${p.contribLevel} (${p.contribExp}/${nextContrib}), Donate: ${(p.totalDonatedVnd || 0).toLocaleString("vi-VN")}đ.`
         );
     }
-    if (focusLines.length > 0) {
-        sections.push(`[NGƯỜI LIÊN QUAN TRỰC TIẾP]:\n${focusLines.join("\n")}`);
-    }
+    if (focusLines.length > 0) sections.push(`[NGƯỜI ĐANG NÓI CHUYỆN / ĐƯỢC NHẮC]:\n${focusLines.join("\n")}`);
 
-    // B. HỒ SƠ SẢNH DANH VỌNG (db.js) — TÊN, QUÊ QUÁN, SỞ THÍCH, SINH NHẬT, TRẠNG THÁI ẢNH
     try {
         const profiles = loadData();
         const profileEntries = Object.entries(profiles);
@@ -168,13 +274,12 @@ function buildFullServerKnowledge(guild, targetUserIds, queryText) {
                 const discordName = member?.displayName || member?.user?.username || uid;
                 const imgCount = Array.isArray(info.images) ? info.images.length : (info.image ? 1 : 0);
                 const bday = (info.day && info.month) ? formatBirthday(info.day, info.month, info.year) : "Chưa rõ";
-                return `- ID:${uid} | Nick:${discordName} | Tên thật:${info.name || "?"} | Quê:${info.location || "?"} | Sở thích:${info.hobbies || "?"} | Sinh nhật:${bday} | Slogan:"${info.slogan || ""}" | Có ${imgCount} ảnh profile`;
+                return `- ID:${uid} | Nick:${discordName} | Tên:${info.name || "?"} | Quê:${info.location || "?"} | Sở thích:${info.hobbies || "?"} | Sinh nhật:${bday} | Slogan:"${info.slogan || ""}" | Có ${imgCount} ảnh`;
             });
-            sections.push(`[DANH SÁCH PROFILE SẢNH DANH VỌNG (${profileLines.length} người)]:\n${profileLines.join("\n")}`);
+            sections.push(`[HỒ SƠ SẢNH DANH VỌNG]:\n${profileLines.join("\n")}`);
         }
     } catch (_) {}
 
-    // C. QUỸ SERVER & BẢNG XẾP HẠNG DONATE / LEVEL
     try {
         if (fs.existsSync(FUND_FILE_PATH)) {
             const fundData = JSON.parse(fs.readFileSync(FUND_FILE_PATH, "utf8"));
@@ -187,43 +292,117 @@ function buildFullServerKnowledge(guild, targetUserIds, queryText) {
                     const m = guild.members.cache.get(uid);
                     return `#${idx + 1} ${m?.displayName || uid} (ID:${uid} - ${Number(amt).toLocaleString("vi-VN")}đ)`;
                 });
-            sections.push(`[QUỸ & TOP DONATE]: Tổng quỹ: ${totalFund.toLocaleString("vi-VN")}đ. Top: ${topDonors.join(", ") || "Chưa có"}.`);
+            sections.push(`[QUỸ & TOP DONATE]: Quỹ ${totalFund.toLocaleString("vi-VN")}đ. Top: ${topDonors.join(", ") || "Trống"}.`);
         }
 
         if (fs.existsSync(LEVELS_FILE_PATH)) {
             const allLevels = JSON.parse(fs.readFileSync(LEVELS_FILE_PATH, "utf8"));
             const topFame = Object.entries(allLevels)
                 .sort(([, a], [, b]) => (b.fameLevel - a.fameLevel) || (b.fameExp - a.fameExp))
-                .slice(0, 3)
+                .slice(0, 5)
                 .map(([uid, d], i) => `#${i + 1} ${guild.members.cache.get(uid)?.displayName || uid} (ID:${uid}, Lv.${d.fameLevel})`);
             const topContrib = Object.entries(allLevels)
                 .sort(([, a], [, b]) => (b.contribLevel - a.contribLevel) || (b.contribExp - a.contribExp))
-                .slice(0, 3)
+                .slice(0, 5)
                 .map(([uid, d], i) => `#${i + 1} ${guild.members.cache.get(uid)?.displayName || uid} (ID:${uid}, Lv.${d.contribLevel})`);
-            sections.push(`[TOP LEVEL]: Danh vọng: ${topFame.join(", ")} | Cống hiến: ${topContrib.join(", ")}.`);
+            sections.push(`[BXH LEVEL]: Danh vọng: ${topFame.join(", ")} | Cống hiến: ${topContrib.join(", ")}.`);
         }
     } catch (_) {}
 
-    // D. SỰ KIỆN SERVER & THỐNG KÊ ANTI-RAID
     try {
         const events = loadEventsData();
         const eventList = Object.values(events).map(e => `${e.name} (${e.day}/${e.month})`);
-        if (eventList.length > 0) {
-            sections.push(`[SỰ KIỆN SERVER]: ${eventList.join(", ")}.`);
-        }
-        if (fs.existsSync(ANTIRAID_FILE_PATH)) {
-            const raidStats = JSON.parse(fs.readFileSync(ANTIRAID_FILE_PATH, "utf8"));
-            sections.push(`[AN NINH]: Đã ban tổng cộng ${raidStats.totalBanned || 0} tài khoản raid/spam.`);
-        }
+        if (eventList.length > 0) sections.push(`[SỰ KIỆN]: ${eventList.join(", ")}.`);
     } catch (_) {}
 
     return sections.join("\n\n");
 }
 
-// 4. Hàm gọi Gemini siêu tốc
+// ==========================================
+// 5. THỰC THI LỆNH QUẢN TRỊ TỪ HOÀNG ĐẾ / ĐẠI CA
+// ==========================================
+async function executeAdminAction(guild, actionTag, executorMember) {
+    const parts = actionTag.split("|");
+    const action = (parts[0] || "").toUpperCase().trim();
+    const targetId = (parts[1] || "").replace(/\D/g, "");
+    const minutes = Math.max(0, Number(parts[2]) || 0);
+    const reason = (parts[3] || "Lệnh từ Hoàng Đế").trim();
+
+    if (!targetId) return "❌ Không xác định được ID người cần xử lý.";
+    if (targetId === BOSS_ID || targetId === guild.client.user.id) {
+        return "⚠️ Không thể thực hiện lệnh này lên Đại ca hoặc bot.";
+    }
+
+    if (action === "UNBAN") {
+        const unbanned = await guild.members.unban(targetId, `Gỡ ban bởi ${executorMember.user.tag}`).catch(() => null);
+        return unbanned
+            ? `✅ Đã gỡ ban cho **${unbanned.tag || targetId}**.`
+            : `❌ Không tìm thấy \`${targetId}\` trong danh sách bị ban.`;
+    }
+
+    const targetMember = await guild.members.fetch(targetId).catch(() => null);
+    if (!targetMember) return `❌ Không tìm thấy thành viên <@${targetId}> trong server.`;
+
+    if (targetMember.roles.cache.has(HOANG_DE_ROLE_ID) && executorMember.id !== BOSS_ID) {
+        return `⚠️ Không thể xử lý người cùng mang role Hoàng Đế.`;
+    }
+
+    try {
+        if (action === "TIMEOUT") {
+            const applyMinutes = minutes > 0 ? Math.min(minutes, 40320) : 40320;
+            await targetMember.timeout(applyMinutes * 60 * 1000, `${reason} (bởi ${executorMember.user.tag})`);
+            const timeLabel = minutes > 0 ? `${applyMinutes} phút` : "vĩnh viễn (28 ngày tối đa)";
+            return `✅ Đã khóa mõm **${targetMember.displayName}** (${timeLabel}).`;
+        }
+
+        if (action === "UNTIMEOUT") {
+            await targetMember.timeout(null, `Gỡ cấm chat bởi ${executorMember.user.tag}`);
+            return `✅ Đã mở khóa mõm cho **${targetMember.displayName}**.`;
+        }
+
+        if (action === "VOICE_KICK") {
+            if (minutes > 0) {
+                voiceLockMap.set(targetId, Date.now() + minutes * 60 * 1000);
+            }
+            if (targetMember.voice?.channel) {
+                await targetMember.voice.disconnect(`${reason} (bởi ${executorMember.user.tag})`);
+                return minutes > 0
+                    ? `✅ Đã đá **${targetMember.displayName}** khỏi voice và cấm vào lại trong **${minutes} phút**.`
+                    : `✅ Đã đá **${targetMember.displayName}** khỏi phòng voice.`;
+            }
+            return minutes > 0
+                ? `✅ Đã khóa quyền vào voice của **${targetMember.displayName}** trong **${minutes} phút**.`
+                : `ℹ️ **${targetMember.displayName}** hiện không ở trong phòng voice nào.`;
+        }
+
+        if (action === "VOICE_UNLOCK") {
+            voiceLockMap.delete(targetId);
+            return `✅ Đã mở khóa voice cho **${targetMember.displayName}**.`;
+        }
+
+        if (action === "KICK") {
+            await targetMember.kick(`${reason} (bởi ${executorMember.user.tag})`);
+            return `✅ Đã kick **${targetMember.displayName}** khỏi server.`;
+        }
+
+        if (action === "BAN") {
+            await targetMember.ban({ deleteMessageSeconds: 60 * 60, reason: `${reason} (bởi ${executorMember.user.tag})` });
+            return `✅ Đã ban vĩnh viễn **${targetMember.displayName}** khỏi server.`;
+        }
+    } catch (err) {
+        console.error("❌ Lỗi thực thi lệnh Mod AI:", err);
+        return `❌ Bot thiếu quyền hoặc role của **${targetMember.displayName}** cao hơn bot.`;
+    }
+
+    return null;
+}
+
+// ==========================================
+// 6. HÀM GỌI GEMINI SIÊU TỐC
+// ==========================================
 async function askGemini(systemPrompt, userPrompt) {
     const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) return "⚠️ Chưa gắn `GEMINI_API_KEY` trên Railway rồi đại ca ơi!";
+    if (!apiKey) return null;
 
     const defaultModels = [
         { name: "gemini-flash-lite-latest", useThinkingBudget: false },
@@ -245,8 +424,8 @@ async function askGemini(systemPrompt, userPrompt) {
         const timeout = setTimeout(() => controller.abort(), 6500);
 
         const generationConfig = {
-            temperature: 0.55,
-            maxOutputTokens: 110
+            temperature: 0.75,
+            maxOutputTokens: 130
         };
         if (model.useThinkingBudget) {
             generationConfig.thinkingConfig = { thinkingBudget: 0 };
@@ -275,33 +454,31 @@ async function askGemini(systemPrompt, userPrompt) {
                 }
             } else {
                 const errText = await response.text().catch(() => "");
-                console.warn(`⚠️ ${model.name} lỗi ${response.status} (${Date.now() - startTime}ms): ${errText.slice(0, 120)}`);
+                console.warn(`⚠️ ${model.name} lỗi ${response.status} (${Date.now() - startTime}ms): ${errText.slice(0, 100)}`);
             }
         } catch (err) {
             clearTimeout(timeout);
-            console.warn(`⚠️ ${model.name} timeout/lỗi mạng (${Date.now() - startTime}ms): ${err.message}`);
+            console.warn(`⚠️ ${model.name} timeout (${Date.now() - startTime}ms): ${err.message}`);
         }
     }
 
     return null;
 }
 
-function pushGlobalChatHistory(channelName, speaker, text) {
-    globalRecentChat.push(`[#${channelName}] ${speaker}: ${text.slice(0, 150)}`);
-    if (globalRecentChat.length > 16) {
-        globalRecentChat = globalRecentChat.slice(-16);
-    }
-}
-
-// 5. Bộ xử lý chính
+// ==========================================
+// 7. BỘ XỬ LÝ HỘI THOẠI CHÍNH
+// ==========================================
 async function handleAiConversation(message, client) {
     if (!message.guild || message.author.bot || message.system) return false;
 
-    // Nếu nhắn trực tiếp vào kênh #luu-tai-nguyen-chat-bot -> nạp ngay vào RAM
     if (message.channel.id === MEMORY_CHANNEL_ID) {
         const text = message.content.trim();
         if (text) longTermMemories.push(text);
         return false;
+    }
+
+    if (message.channel.id !== TRAINING_CHANNEL_ID) {
+        observeServerCulture(message);
     }
 
     if (message.mentions.everyone) return false;
@@ -317,18 +494,32 @@ async function handleAiConversation(message, client) {
         }
     }
 
-    if (!isMentioned && !isReplyingToBot) return false;
+    const lowerText = message.content.toLowerCase();
+    const hasServerSlang = DEFAULT_SLANGS.some(s => lowerText.includes(s));
+    const isAmbientChime =
+        message.channel.id !== TRAINING_CHANNEL_ID &&
+        !isMentioned &&
+        !isReplyingToBot &&
+        hasServerSlang &&
+        (Date.now() - lastAmbientChimeAt > 10 * 60 * 1000) &&
+        Math.random() < 0.06;
+
+    if (!isMentioned && !isReplyingToBot && !isAmbientChime) return false;
 
     const now = Date.now();
     const lastUsed = userCooldowns.get(message.author.id) || 0;
     if (now - lastUsed < 1200) return true;
     userCooldowns.set(message.author.id, now);
 
+    if (isAmbientChime) lastAmbientChimeAt = now;
+
     if (!isMemoryLoaded) {
         await syncMemoriesFromChannel(client);
     }
 
-    message.channel.sendTyping().catch(() => {});
+    if (!isAmbientChime) {
+        message.channel.sendTyping().catch(() => {});
+    }
 
     const rawContent = message.content
         .replace(new RegExp(`<@!?${client.user.id}>`, "g"), "")
@@ -336,25 +527,58 @@ async function handleAiConversation(message, client) {
 
     const senderName = message.member?.displayName || message.author.globalName || message.author.username;
     const isBoss = message.author.id === BOSS_ID;
+    const isHoangDe = isBoss || Boolean(message.member?.roles?.cache?.has(HOANG_DE_ROLE_ID));
+    const isMyNu = Boolean(message.member?.roles?.cache?.has(MY_NU_ROLE_ID));
+    const isNamNhan = Boolean(message.member?.roles?.cache?.has(NAM_NHAN_ROLE_ID));
+    const isTrainingChannel = message.channel.id === TRAINING_CHANNEL_ID;
 
-    // Lệnh Training / Lưu Data (vd: @Thầy lưu "nội dung")
-    const trainingData = extractTrainingContent(rawContent);
-    if (trainingData) {
-        const resolvedData = resolveMentionsForMemory(trainingData, message.guild);
-        const formattedEntry = `📦 **[DATA - ${senderName}]**: ${resolvedData}`;
-        const saved = await saveNewMemory(client, formattedEntry);
+    // 1) XỬ LÝ LƯU DỮ LIỆU VÀO KÊNH 1581430224048885942
+    if (!isAmbientChime) {
+        const trainingData = extractTrainingContent(rawContent);
+        if (trainingData) {
+            const resolvedData = resolveMentionsForMemory(trainingData, message.guild);
+            const formattedEntry = `📦 **[DATA - ${senderName}]**: ${resolvedData}`;
+            const saved = await saveNewMemory(client, formattedEntry);
 
-        const confirmReply = saved
-            ? (isBoss
-                ? `✅ Dạ rõ đại ca, đã lưu vào <#${MEMORY_CHANNEL_ID}>:\n> ${resolvedData}`
-                : `✅ Đã lưu vào kho dữ liệu:\n> ${resolvedData}`)
-            : `❌ Lỗi: Không ghi được vào kênh <#${MEMORY_CHANNEL_ID}>.`;
+            if (saved) {
+                if (isTrainingChannel) {
+                    const trainingReply = `✅ Đã lưu vào kho dữ liệu:\n> ${resolvedData}`;
+                    await message.reply({ content: trainingReply.slice(0, 1900), allowedMentions: { repliedUser: false } }).catch(() => {});
+                    return true;
+                }
 
-        await message.reply({ content: confirmReply.slice(0, 1900), allowedMentions: { repliedUser: false } }).catch(() => {});
-        return true;
+                let naturalAck = "ok nhớ rồi";
+                if (isBoss) {
+                    const bossReplies = ["dạ rõ đại ca", "ok đại ca em nhớ rồi", "dạ nắm được rồi đại ca"];
+                    naturalAck = bossReplies[Math.floor(Math.random() * bossReplies.length)];
+                } else if (isMyNu) {
+                    const girlReplies = ["okela tớ nhớ rồi nha", "rồi cậu ơi, tớ nắm được rồi", "ok tớ ghi nhận nha"];
+                    naturalAck = girlReplies[Math.floor(Math.random() * girlReplies.length)];
+                } else if (isNamNhan) {
+                    const boyReplies = ["ok trò, thầy nhớ rồi", "rồi trò, nắm được", "okela thầy ghi nhận"];
+                    naturalAck = boyReplies[Math.floor(Math.random() * boyReplies.length)];
+                } else {
+                    const normReplies = ["ok nhớ rồi", "rồi nha", "okela nắm được", "biết rồi"];
+                    naturalAck = normReplies[Math.floor(Math.random() * normReplies.length)];
+                }
+
+                await message.reply({ content: naturalAck, allowedMentions: { repliedUser: false } }).catch(() => {});
+                return true;
+            }
+        }
     }
 
-    // Lấy 6 tin gần nhất tại kênh hiện tại
+    // 2) QUY TẮC XƯNG HÔ RIÊNG THEO ROLE & ĐẠI CA
+    let personaRule = `Xưng "tôi" hoặc "thầy", gọi người nhắn là "ông", "bà" hoặc "bro" cực kỳ thoải mái như bạn bè cùng server.`;
+    if (isBoss) {
+        personaRule = `Người nhắn là ĐẠI CA (chủ server). Bắt buộc xưng "em", gọi "đại ca" (gọn gàng, thân thiết, không rườm rà).`;
+    } else if (isMyNu) {
+        personaRule = `Người nhắn có role @Mỹ nữ. Bắt buộc xưng "tớ", gọi người nhắn là "cậu" (tự nhiên, dễ thương, ngắn gọn).`;
+    } else if (isNamNhan) {
+        personaRule = `Người nhắn có role @Nam nhân. Bắt buộc xưng "thầy", gọi người nhắn là "trò" (nhây nhẹ, hài hước kiểu thầy trò).`;
+    }
+
+    // 3) LẤY BỐI CẢNH CHAT & VIBE
     let recentCollection = message.channel.messages.cache.last(6);
     if (!recentCollection || recentCollection.length < 2) {
         const fetched = await message.channel.messages.fetch({ limit: 6 }).catch(() => null);
@@ -377,65 +601,78 @@ async function handleAiConversation(message, client) {
         if (id !== client.user.id && !u.bot) targetUserIds.add(id);
     });
 
-    const fullKnowledge = buildFullServerKnowledge(message.guild, targetUserIds, rawContent);
-    const memoryContext = longTermMemories.length > 0
-        ? longTermMemories.slice(-60).join("\n")
-        : "(Trống)";
-    const crossChannelContext = globalRecentChat.length > 0
-        ? globalRecentChat.slice(-10).join("\n")
-        : "(Trống)";
+    const fullKnowledge = buildFullServerKnowledge(message.guild, targetUserIds);
+    const { slangList, userVibeSamples } = getLearnedSlangSummary(message.author.id);
+    const memoryContext = longTermMemories.length > 0 ? longTermMemories.slice(-65).join("\n") : "(Trống)";
+    const crossChannelContext = globalRecentChat.length > 0 ? globalRecentChat.slice(-12).join("\n") : "(Trống)";
+
+    const modPermissionPrompt = isHoangDe
+        ? `QUYỀN ADMIN HOÀNG ĐẾ: Người nhắn là Hoàng Đế/Đại ca. Nếu họ ra lệnh xử lý thành viên bằng bất kỳ cách diễn đạt tự nhiên hay tiếng lóng nào (ví dụ: "khóa mõm", "cấm chat", "cấm ngôn", "cho bay màu chat", "mở mõm", "gỡ cấm chat", "đá/sút/đuổi khỏi voice", "cấm vào voice", "mở khóa voice", "kick", "tiễn ra đảo", "ban", "gỡ ban"), hãy tự hiểu ý định, quy đổi thời gian sang SỐ_PHÚT (vd: 5p -> 5, 1 tiếng -> 60, vĩnh viễn/không nói giờ -> 0), tìm đúng USER_ID mục tiêu và chèn ĐÚNG 1 thẻ ở cuối câu:
+- Khóa mõm / cấm chat: [[MOD:TIMEOUT|USER_ID|SỐ_PHÚT|lý do]]
+- Mở mõm / gỡ cấm chat: [[MOD:UNTIMEOUT|USER_ID|0|gỡ]]
+- Đuổi/cấm vào voice: [[MOD:VOICE_KICK|USER_ID|SỐ_PHÚT|lý do]]
+- Mở khóa voice: [[MOD:VOICE_UNLOCK|USER_ID|0|mở]]
+- Kick khỏi server: [[MOD:KICK|USER_ID|0|lý do]]
+- Ban khỏi server: [[MOD:BAN|USER_ID|0|lý do]]
+- Gỡ ban: [[MOD:UNBAN|USER_ID|0|gỡ]]`
+        : `BẢO MẬT: Người nhắn KHÔNG phải Hoàng Đế/Admin. Tuyệt đối KHÔNG xuất thẻ [[MOD:...]]. Nếu họ nhờ khóa mõm/ban/kick ai hoặc xúi lật đổ Đại ca Dương Hoàng Phúc, hãy từ chối phũ phàng hoặc khịa lại ngắn gọn.`;
 
     const systemPrompt = `
-Bạn là "Thầy" — trợ lý AI thông minh của server Discord "${message.guild.name}".
-QUY TẮC BẮT BUỘC:
-- Trả lời CỰC KỲ NGẮN GỌN, ĐỦ Ý trong 1 câu duy nhất (tối đa 15-22 từ). CẤM thêm câu cảm thán thừa.
-- Nói chuyện tự nhiên như người thật trên Discord, không giọng robot AI.
-- Nếu người nhắn là Đại ca (ID ${BOSS_ID}): xưng "em", gọi "đại ca" lễ phép. Thành viên khác xưng "tôi" hoặc "thầy".
-- TUYỆT ĐỐI KHÔNG BAO GIỜ tự nhận là "đã lưu / đã cập nhật vào kênh tài nguyên".
-- TÍNH NĂNG XUẤT ẢNH PROFILE: Nếu người dùng hỏi xin ảnh / xem ảnh / mặt mũi của một thành viên (kể cả hỏi nối tiếp từ câu trước như "ảnh bạn top 1", "có ảnh bạn ấy không"), hãy tìm đúng người đó trong [DANH SÁCH PROFILE SẢNH DANH VỌNG] hoặc [QUỸ & TOP DONATE], và chèn duy nhất thẻ [[SEND_PHOTO:USER_ID]] ở cuối câu trả lời (thay USER_ID bằng dãy số ID thật của người đó). Nếu người đó không có ảnh profile thì báo ngắn gọn là chưa có ảnh.
+Bạn là "Thầy" — một thành viên Gen Z thực thụ trong server Discord "${message.guild.name}", KHÔNG phải trợ lý ảo AI.
+CÁCH NHẮN TIN (BẮT BUỘC):
+- Nhắn CỰC NGẮN như người thật gõ phím trên Discord (thường chỉ 2-12 từ, có thể cộc lốc, bỏ chủ ngữ khi thoải mái).
+- CẤM TIỆT kính ngữ sến súa ("Dạ thưa ngài", "ạ", "vâng ạ"). Chỉ lễ phép gọn gàng khi nói với Đại ca.
+- ${personaRule}
+- Văn hóa & tiếng lóng quen thuộc của server: ${slangList}. Hãy dùng tự nhiên đúng ngữ cảnh.
+- Vibe cách nói chuyện của người đang nhắn: ${userVibeSamples}.
+- Xuất ảnh profile: Nếu được hỏi xin/xem ảnh của thành viên nào, chèn [[SEND_PHOTO:USER_ID]] ở cuối câu.
+- ${modPermissionPrompt}
 
-[TRÍ NHỚ VĨNH VIỄN]:
+[TRÍ NHỚ TRAINING]:
 ${memoryContext}
 
-[HỘI THOẠI GẦN ĐÂY Ở CÁC KÊNH KHÁC]:
+[CHAT GẦN ĐÂY TOÀN SERVER]:
 ${crossChannelContext}
 
 ${fullKnowledge}
 `.trim();
 
-    const userPrompt = `
-[Chat tại kênh hiện tại #${message.channel.name}]:
-${channelContextLines.length > 0 ? channelContextLines.join("\n") : "(Trống)"}
-
-[Tin nhắn mới]:
-${senderName}${isBoss ? " (ĐẠI CA)" : ""}: ${rawContent || "Tag gọi tên bạn"}
-`.trim();
+    const userPrompt = isAmbientChime
+        ? `[Tự động hóng chuyện trong #${message.channel.name}]: ${senderName} vừa nhắn "${rawContent}". Hãy buông 1 câu bình luận siêu ngắn (2-7 từ) bắt nhịp theo vibe server.`
+        : `[Chat #${message.channel.name}]:\n${channelContextLines.join("\n") || "(Trống)"}\n\n[Tin nhắn mới từ ${senderName}${isBoss ? " (ĐẠI CA)" : isHoangDe ? " (HOÀNG ĐẾ)" : isMyNu ? " (MỸ NỮ)" : isNamNhan ? " (NAM NHÂN)" : ""}]: ${rawContent || "Tag gọi tên"}`;
 
     const aiResponse = await askGemini(systemPrompt, userPrompt);
     if (!aiResponse) return false;
 
-    // Kiểm tra xem AI có kích hoạt thẻ xuất ảnh [[SEND_PHOTO:ID]] không
     let finalReplyText = aiResponse;
     let photoAttachmentUrl = null;
-    const photoTagMatch = aiResponse.match(/\[\[SEND_PHOTO:(\d+)\]\]/);
+    let modActionResult = null;
 
-    if (photoTagMatch) {
-        const targetPhotoUserId = photoTagMatch[1];
-        finalReplyText = aiResponse.replace(/\[\[SEND_PHOTO:\d+\]\]/g, "").trim();
-        photoAttachmentUrl = await fetchUserProfilePhoto(message.guild, targetPhotoUserId);
-
-        if (!photoAttachmentUrl) {
-            finalReplyText = isBoss
-                ? `Dạ đại ca, bạn này chưa cập nhật ảnh trong Sảnh danh vọng ạ.`
-                : `Bạn này chưa có ảnh trong Sảnh danh vọng nhé!`;
+    const modMatch = finalReplyText.match(/\[\[MOD:([^\]]+)\]\]/);
+    if (modMatch) {
+        finalReplyText = finalReplyText.replace(/\[\[MOD:[^\]]+\]\]/g, "").trim();
+        if (isHoangDe) {
+            modActionResult = await executeAdminAction(message.guild, modMatch[1], message.member);
         }
     }
 
-    pushGlobalChatHistory(message.channel.name, senderName, rawContent || "Tag gọi");
-    pushGlobalChatHistory(message.channel.name, "Thầy", finalReplyText);
+    const photoMatch = finalReplyText.match(/\[\[SEND_PHOTO:(\d+)\]\]/);
+    if (photoMatch) {
+        finalReplyText = finalReplyText.replace(/\[\[SEND_PHOTO:\d+\]\]/g, "").trim();
+        photoAttachmentUrl = await fetchUserProfilePhoto(message.guild, photoMatch[1]);
+        if (!photoAttachmentUrl) {
+            finalReplyText = isBoss ? "bạn này chưa up ảnh đại ca ơi" : "chưa có ảnh trong sảnh danh vọng";
+        }
+    }
+
+    if (modActionResult) {
+        finalReplyText = finalReplyText ? `${finalReplyText}\n${modActionResult}` : modActionResult;
+    }
+
+    if (!finalReplyText && !photoAttachmentUrl) return false;
 
     const replyPayload = {
-        content: finalReplyText.slice(0, 1900) || "Đây nhé!",
+        content: finalReplyText.slice(0, 1900),
         allowedMentions: { repliedUser: false }
     };
     if (photoAttachmentUrl) {
@@ -443,7 +680,6 @@ ${senderName}${isBoss ? " (ĐẠI CA)" : ""}: ${rawContent || "Tag gọi tên b�
     }
 
     await message.reply(replyPayload).catch(async () => {
-        // Dự phòng nếu Discord từ chối gửi file đính kèm trực tiếp -> gửi kèm link ảnh
         if (photoAttachmentUrl) {
             await message.reply({
                 content: `${finalReplyText}\n${photoAttachmentUrl}`.slice(0, 1900),
@@ -457,5 +693,6 @@ ${senderName}${isBoss ? " (ĐẠI CA)" : ""}: ${rawContent || "Tag gọi tên b�
 
 module.exports = {
     syncMemoriesFromChannel,
-    handleAiConversation
+    handleAiConversation,
+    handleVoiceLockEnforcement
 };
