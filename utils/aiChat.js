@@ -30,7 +30,6 @@ let isMemoryLoaded = false;
 let cachedFastModel = null;
 const userCooldowns = new Map();
 const voiceLockMap = new Map();
-let lastAmbientChimeAt = 0;
 
 const DEFAULT_SLANGS = [
     "phệt",
@@ -38,19 +37,56 @@ const DEFAULT_SLANGS = [
     "chưa được khôn"
 ];
 
+// 10 góc tiếp cận ngẫu nhiên để bot không bao giờ lặp văn mẫu khi tự hóng chuyện
+const AMBIENT_VIBES = [
+    "khịa nhẹ 1 câu tỉnh bơ đúng trọng tâm tin nhắn vừa rồi",
+    "buông 1 câu hỏi ngược ngắn gọn gây lú cho người nhắn",
+    "nhận xét phũ phàng nhưng hài hước kiểu bạn thân cùng server",
+    "đổ thêm dầu vào lửa 1 cách tinh tế bằng 3-6 từ",
+    "hóng hớt ngơ ngác kiểu 'ủa rồi liên quan gì'",
+    "bắt bẻ đúng 1 chi tiết sơ hở trong câu của người nhắn",
+    "chốt hạ 1 câu triết lý Gen Z ngắn gọn, lạnh lùng",
+    "đồng tình bất ngờ nhưng theo kiểu nửa đùa nửa thật",
+    "cà khịa nhẹ bằng 1 từ lóng tự nhiên của server nếu hợp cảnh",
+    "buông 1 câu cảm thán cụt ngủn đúng chất dân Discord"
+];
+
 function loadSlangStats() {
     try {
         if (fs.existsSync(SLANG_FILE_PATH)) {
-            return JSON.parse(fs.readFileSync(SLANG_FILE_PATH, "utf8"));
+            const parsed = JSON.parse(fs.readFileSync(SLANG_FILE_PATH, "utf8"));
+            return {
+                counts: parsed.counts || {},
+                userVibes: parsed.userVibes || {},
+                nextAmbientAllowedAt: Number(parsed.nextAmbientAllowedAt) || 0,
+                recentAmbientReplies: Array.isArray(parsed.recentAmbientReplies) ? parsed.recentAmbientReplies : []
+            };
         }
     } catch (_) {}
-    return { counts: {}, userVibes: {} };
+    return { counts: {}, userVibes: {}, nextAmbientAllowedAt: 0, recentAmbientReplies: [] };
 }
 
 function saveSlangStats(stats) {
     try {
         fs.writeFileSync(SLANG_FILE_PATH, JSON.stringify(stats, null, 2), "utf8");
     } catch (_) {}
+}
+
+// Tính thời điểm được phép hóng chuyện tiếp theo: ngẫu nhiên từ 12 tiếng đến 60 tiếng (1-2 lần/ngày hoặc 2-3 ngày/lần)
+function scheduleNextAmbientTime(replyText) {
+    const stats = loadSlangStats();
+    const minHours = 12;
+    const maxHours = 60;
+    const randomDelayMs = (minHours + Math.random() * (maxHours - minHours)) * 60 * 60 * 1000;
+    stats.nextAmbientAllowedAt = Date.now() + Math.round(randomDelayMs);
+
+    if (replyText) {
+        stats.recentAmbientReplies.push(replyText.trim());
+        if (stats.recentAmbientReplies.length > 8) {
+            stats.recentAmbientReplies = stats.recentAmbientReplies.slice(-8);
+        }
+    }
+    saveSlangStats(stats);
 }
 
 // ==========================================
@@ -105,7 +141,6 @@ function recordMemberTraffic(member, type) {
     }
 }
 
-// Bóc tách dữ liệu từ tin nhắn & Embed của Mimu / Carl-bot ở #welcome, #goodbye, #chat-chung
 function parseBotTrafficMessage(msg, guild, fallbackType = null) {
     if (!msg.author?.bot) return null;
 
@@ -122,10 +157,7 @@ function parseBotTrafficMessage(msg, guild, fallbackType = null) {
 
     if (!type) return null;
 
-    // 1. Lấy tên từ Embed Author của Mimu (vd: "duckiee0707", "aichukhphaihoa")
     let targetName = embedAuthor.trim();
-
-    // 2. Lấy User ID được tag trong tin nhắn Mimu/Carl-bot (vd: "chào mừng <@123456>" hoặc "chào <@123456> đi này")
     let targetId = "";
     const mentionMatches = [...combined.matchAll(/<@!?(\d+)>/g)];
     if (mentionMatches.length > 0) {
@@ -140,7 +172,6 @@ function parseBotTrafficMessage(msg, guild, fallbackType = null) {
         }
     }
 
-    // 3. Nếu Mimu báo "chào tạm biệt aichukhphaihoa !!" mà không có tag/embedAuthor
     if (!targetName) {
         const byeMatch = rawText.match(/chào tạm biệt\s+([^\s!]+)/i);
         if (byeMatch) targetName = byeMatch[1];
@@ -169,7 +200,6 @@ async function buildMemberTrafficContext(guild) {
 
     const addEvent = (ev) => {
         if (!ev) return;
-        // Chống trùng lặp trong vòng 2 phút cùng người & cùng loại sự kiện
         const bucket = Math.floor(ev.timestamp / 120000);
         const dedupKey = `${ev.type}_${ev.displayName.toLowerCase()}_${bucket}`;
         if (seenKeys.has(dedupKey)) return;
@@ -177,7 +207,6 @@ async function buildMemberTrafficContext(guild) {
         mergedEvents.push(ev);
     };
 
-    // 1. Nạp từ log nội bộ của bot
     for (const item of loadMemberLogs().slice(-60)) {
         addEvent({
             type: item.type,
@@ -189,7 +218,6 @@ async function buildMemberTrafficContext(guild) {
         });
     }
 
-    // 2. Quét song song kênh #welcome, #goodbye và #chat-chung (nơi Mimu & Carl-bot báo)
     const channelsToScan = Array.from(new Set([
         WELCOME_CHANNEL_ID,
         GOODBYE_CHANNEL_ID,
@@ -219,7 +247,6 @@ async function buildMemberTrafficContext(guild) {
         return `[NHẬT KÝ VÀO / OUT SERVER (Giờ hiện tại: ${todayInfo.fullStr})]: Chưa ghi nhận lượt vào/ra nào.`;
     }
 
-    // Sắp xếp chuẩn theo thời gian từ cũ đến mới và lấy 65 sự kiện gần nhất
     mergedEvents.sort((a, b) => a.timestamp - b.timestamp);
     const formattedLines = mergedEvents.slice(-65).map(ev => {
         let dayTag = ev.dateKey;
@@ -479,7 +506,8 @@ function getLearnedSlangSummary(targetUserId) {
 
     return {
         slangList: allSlangs.join(", "),
-        userVibeSamples: userSamples.length > 0 ? userSamples.join(" | ") : "Chưa rõ"
+        userVibeSamples: userSamples.length > 0 ? userSamples.join(" | ") : "Chưa rõ",
+        recentAmbientReplies: stats.recentAmbientReplies || []
     };
 }
 
@@ -615,7 +643,6 @@ async function buildFullServerKnowledge(guild, targetUserIds, includeTraffic = f
         if (eventList.length > 0) sections.push(`[SỰ KIỆN]: ${eventList.join(", ")}.`);
     } catch (_) {}
 
-    // Quét nhật ký vào/out từ Mimu, Carl-bot và log nội bộ khi cần
     if (includeTraffic) {
         const trafficText = await buildMemberTrafficContext(guild);
         sections.push(trafficText);
@@ -706,7 +733,7 @@ async function executeAdminAction(guild, actionTag, executorMember) {
 // ==========================================
 // 7. HÀM GỌI GEMINI SIÊU TỐC (CHỐNG 503 & MỞ KHÓA GEN Z)
 // ==========================================
-async function askGemini(systemPrompt, userPrompt, maxTokens = 160) {
+async function askGemini(systemPrompt, userPrompt, maxTokens = 160, temperature = 0.8) {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) return null;
 
@@ -739,7 +766,7 @@ async function askGemini(systemPrompt, userPrompt, maxTokens = 160) {
         const timeout = setTimeout(() => controller.abort(), 6500);
 
         const generationConfig = {
-            temperature: 0.78,
+            temperature,
             maxOutputTokens: maxTokens
         };
         if (model.useThinkingBudget) {
@@ -810,24 +837,24 @@ async function handleAiConversation(message, client) {
         }
     }
 
+    // Giãn cách tự hóng chuyện ở #chat-chung: chỉ 1-2 lần/ngày hoặc 2-3 ngày/lần (12h -> 60h/lần)
+    const now = Date.now();
+    const currentStats = loadSlangStats();
     const isGeneralChat = message.channel.id === GENERAL_CHAT_CHANNEL_ID;
-    const isValidChatMsg = message.content.trim().length >= 4 && !message.content.startsWith("/");
+    const isValidChatMsg = message.content.trim().length >= 8 && !message.content.startsWith("/") && !message.content.includes("http");
     const isAmbientChime =
         isGeneralChat &&
         !isMentioned &&
         !isReplyingToBot &&
         isValidChatMsg &&
-        (Date.now() - lastAmbientChimeAt > 10 * 60 * 1000) &&
-        Math.random() < 0.05;
+        now >= currentStats.nextAmbientAllowedAt &&
+        Math.random() < 0.008;
 
     if (!isMentioned && !isReplyingToBot && !isAmbientChime) return false;
 
-    const now = Date.now();
     const lastUsed = userCooldowns.get(message.author.id) || 0;
     if (now - lastUsed < 1200) return true;
     userCooldowns.set(message.author.id, now);
-
-    if (isAmbientChime) lastAmbientChimeAt = now;
 
     if (!isMemoryLoaded) {
         await syncMemoriesFromChannel(client);
@@ -915,7 +942,7 @@ async function handleAiConversation(message, client) {
         personaRule = `Người nhắn có role @Nam nhân. Bắt buộc xưng "thầy", gọi người nhắn là "trò" (nhây nhẹ, hài hước kiểu thầy trò).`;
     }
 
-    const { slangList, userVibeSamples } = getLearnedSlangSummary(message.author.id);
+    const { slangList, userVibeSamples, recentAmbientReplies } = getLearnedSlangSummary(message.author.id);
     const memoryContext = longTermMemories.length > 0 ? longTermMemories.slice(-65).join("\n") : "(Trống)";
 
     // 3) CHẾ ĐỘ TÓM TẮT TOÀN BỘ CHAT HÔM NAY (KIỂU META AI)
@@ -927,7 +954,7 @@ Bạn là "Thầy" — một thành viên Gen Z hóng hớt trong server Discord
 NHIỆM VỤ: Tóm tắt toàn bộ diễn biến cuộc trò chuyện trong ngày hôm nay (từ 00:00 đến hiện tại) của kênh #${digest.channelName} theo phong cách kể chuyện hóng biến của Meta AI trên Messenger:
 - Kể tự nhiên, gần gũi, hài hước, cà khịa nhẹ đúng vibe server, tuyệt đối KHÔNG liệt kê cứng nhắc kiểu "1. A nói..., 2. B nói...".
 - Xâu chuỗi các chủ đề/drama nổi bật từ sáng đến tối (ai khịa ai, kèo cọt gì, dùng từ lóng server như ${slangList} nếu hợp).
-- Gói gọn súc tích trong 3 đến 5 câu, không kính ngữ sến súa.
+- Gói gọn súc tích trong 3 đến 5 câu, không kính ngữ sến súa, KHÔNG spam icon cười ":)))" hay "=)))".
 - ${personaRule}
 
 [TRÍ NHỚ TRAINING]:
@@ -936,17 +963,18 @@ ${memoryContext}
 
         const summaryUserPrompt = `[Người hỏi: ${senderName}]: "${rawContent}"\n\n[Toàn bộ ${digest.totalCount} tin nhắn trong ngày hôm nay của #${digest.channelName}]:\n${digest.transcript}`;
 
-        const summaryReply = await askGemini(summarySystemPrompt, summaryUserPrompt, 350);
+        const summaryReply = await askGemini(summarySystemPrompt, summaryUserPrompt, 350, 0.8);
         if (!summaryReply) return false;
 
+        const cleanSummary = summaryReply.replace(/[\s]*[:=]\){2,}\s*$/g, "").trim();
         await message.reply({
-            content: summaryReply.slice(0, 1900),
+            content: cleanSummary.slice(0, 1900),
             allowedMentions: { repliedUser: false }
         }).catch(() => {});
         return true;
     }
 
-    // 4) CHẾ ĐỘ CHAT THƯỜNG, TRA CỨU VÀO/OUT SERVER, XUẤT ẢNH & LỆNH ADMIN
+    // 4) CHẾ ĐỘ CHAT THƯỜNG, HÓNG CHUYỆN NGẪU NHIÊN, TRA CỨU VÀO/OUT SERVER, XUẤT ẢNH & LỆNH ADMIN
     let recentCollection = message.channel.messages.cache.last(6);
     if (!recentCollection || recentCollection.length < 2) {
         const fetched = await message.channel.messages.fetch({ limit: 6 }).catch(() => null);
@@ -960,7 +988,11 @@ ${memoryContext}
             const authorLabel = m.author.id === client.user.id
                 ? "Thầy (Bạn)"
                 : (m.member?.displayName || m.author.username);
-            const cleanMsg = m.content.replace(new RegExp(`<@!?${client.user.id}>`, "g"), "@Thầy").slice(0, 120);
+            const cleanMsg = m.content
+                .replace(new RegExp(`<@!?${client.user.id}>`, "g"), "@Thầy")
+                .replace(/[:=]\){2,}/g, "")
+                .trim()
+                .slice(0, 120);
             return `${authorLabel}: ${cleanMsg}`;
         });
 
@@ -987,10 +1019,12 @@ ${memoryContext}
     const systemPrompt = `
 Bạn là "Thầy" — một thành viên Gen Z thực thụ trong server Discord "${message.guild.name}", KHÔNG phải trợ lý ảo AI.
 CÁCH NHẮN TIN (BẮT BUỘC):
-- Nhắn CỰC NGẮN như người thật gõ phím trên Discord (thường chỉ 2-12 từ, có thể cộc lốc, bỏ chủ ngữ khi thoải mái; riêng khi liệt kê danh sách người vào/out server thì kể đủ tên + giờ rõ ràng nhưng vẫn gọn gàng).
+- Nhắn CỰC NGẮN như người thật gõ phím trên Discord (thường chỉ 2-12 từ, tỉnh bơ, cộc lốc, bỏ chủ ngữ khi thoải mái; riêng khi liệt kê danh sách người vào/out server thì kể đủ tên + giờ rõ ràng).
+- CẤM TIỆT spam icon cười ":)))", "=)))", ":))", "=))" ở cuối câu (nói chuyện mặt lạnh/tỉnh bơ mới ngầu, không tự cười vào câu của mình).
+- CẤM TIỆT lặp đi lặp lại câu "Chưa được khôn" một cách máy móc.
 - CẤM TIỆT kính ngữ sến súa ("Dạ thưa ngài", "ạ", "vâng ạ"). Chỉ lễ phép gọn gàng khi nói với Đại ca / Hoàng Đế.
 - ${personaRule}
-- Văn hóa & tiếng lóng quen thuộc của server: ${slangList}. Hãy dùng tự nhiên đúng ngữ cảnh.
+- Văn hóa & tiếng lóng quen thuộc của server: ${slangList}. Dùng tiết chế, đúng ngữ cảnh.
 - Vibe cách nói chuyện của người đang nhắn: ${userVibeSamples}.
 - Tra cứu người vào/out server: Đối chiếu chính xác thời gian từ mục [NHẬT KÝ VÀO / OUT SERVER] để trả lời đúng ai vào/out hôm nay, hôm qua, vừa nãy hay khung giờ được hỏi.
 - Xuất ảnh profile: Nếu được hỏi xin/xem ảnh của thành viên nào, chèn [[SEND_PHOTO:USER_ID]] ở cuối câu.
@@ -1005,11 +1039,21 @@ ${crossChannelContext}
 ${fullKnowledge}
 `.trim();
 
+    const randomVibeAngle = AMBIENT_VIBES[Math.floor(Math.random() * AMBIENT_VIBES.length)];
+    const avoidRepeatBlock = recentAmbientReplies.length > 0
+        ? `\n- TUYỆT ĐỐI KHÔNG lặp lại hoặc na ná các câu đã buông gần đây: ${recentAmbientReplies.map(r => `"${r}"`).join(", ")}.`
+        : "";
+
     const userPrompt = isAmbientChime
-        ? `[Tự động hóng chuyện ngẫu nhiên trong #${message.channel.name}]: ${senderName} vừa nhắn "${rawContent}". Hãy buông 1 câu bình luận siêu ngắn (2-7 từ) bắt nhịp theo vibe/quy tắc đã train (vd: "Chưa được khôn" nếu hợp ngữ cảnh).`
+        ? `[Bối cảnh #${message.channel.name}]:\n${channelContextLines.join("\n") || "(Trống)"}\n\n[Nhiệm vụ hóng chuyện ngẫu nhiên]: ${senderName} vừa nhắn "${rawContent}". Hãy tự nhiên chen ngang 1 câu duy nhất (3-10 từ) theo phong cách: **${randomVibeAngle}**. Sáng tạo, đa dạng câu chữ, tỉnh bơ, KHÔNG dùng ":)))" và KHÔNG dùng "Chưa được khôn".${avoidRepeatBlock}`
         : `[Chat #${message.channel.name}]:\n${channelContextLines.join("\n") || "(Trống)"}\n\n[Tin nhắn mới từ ${senderName} (ID:${message.author.id})${isBoss ? " (ĐẠI CA)" : isHoangDe ? " (HOÀNG ĐẾ)" : isMyNu ? " (MỸ NỮ)" : isNamNhan ? " (NAM NHÂN)" : ""}]: ${rawContent || "Tag gọi tên"}`;
 
-    const aiResponse = await askGemini(systemPrompt, userPrompt, isTrafficQuery ? 320 : 140);
+    const aiResponse = await askGemini(
+        systemPrompt,
+        userPrompt,
+        isTrafficQuery ? 320 : 140,
+        isAmbientChime ? 0.95 : 0.78
+    );
     if (!aiResponse) return false;
 
     let finalReplyText = aiResponse;
@@ -1033,11 +1077,18 @@ ${fullKnowledge}
         }
     }
 
+    finalReplyText = finalReplyText.replace(/[\s]*[:=]\){2,}\s*$/g, "").trim();
+
     if (modActionResult) {
         finalReplyText = finalReplyText ? `${finalReplyText}\n${modActionResult}` : modActionResult;
     }
 
     if (!finalReplyText && !photoAttachmentUrl) return false;
+
+    // Nếu là câu hóng chuyện ngẫu nhiên, khóa lịch cho lần tiếp theo từ 12h đến 60h tới & ghi nhớ để tránh lặp
+    if (isAmbientChime) {
+        scheduleNextAmbientTime(finalReplyText);
+    }
 
     const replyPayload = {
         content: finalReplyText.slice(0, 1900),
