@@ -1,6 +1,6 @@
 let cachedFastModel = null;
 
-async function askGeminiWithTools({ systemPrompt, userPrompt, tools = [], maxTokens = 200, temperature = 0.8 }) {
+async function askGeminiWithTools({ systemPrompt, userPrompt, tools = [], maxTokens = 200, temperature = 0.8, jsonMode = false }) {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) return null;
 
@@ -30,12 +30,15 @@ async function askGeminiWithTools({ systemPrompt, userPrompt, tools = [], maxTok
         const startTime = Date.now();
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${model.name}:generateContent?key=${apiKey}`;
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 7000);
+        const timeout = setTimeout(() => controller.abort(), jsonMode ? 12000 : 7000);
 
         const generationConfig = {
             temperature,
             maxOutputTokens: maxTokens
         };
+        if (jsonMode) {
+            generationConfig.responseMimeType = "application/json";
+        }
         if (model.useThinkingBudget) {
             generationConfig.thinkingConfig = { thinkingBudget: 0 };
         }
@@ -47,7 +50,7 @@ async function askGeminiWithTools({ systemPrompt, userPrompt, tools = [], maxTok
             generationConfig
         };
 
-        if (tools.length > 0) {
+        if (tools.length > 0 && !jsonMode) {
             payload.tools = [{ functionDeclarations: tools }];
         }
 

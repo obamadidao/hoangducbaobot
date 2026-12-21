@@ -5,7 +5,6 @@ const { askGeminiWithTools } = require("./geminiClient");
 
 let isThemeJobRunning = false;
 
-// Bộ chuyển đổi font chữ thẩm mỹ (vẫn giữ chuẩn hiển thị trên Discord)
 const FONT_MAPS = {
     small_caps: {
         a: "ᴀ", b: "ʙ", c: "ᴄ", d: "ᴅ", e: "ᴇ", f: "ꜰ", g: "ɢ", h: "ʜ", i: "ɪ", j: "ᴊ", k: "ᴋ", l: "ʟ", m: "ᴍ",
@@ -48,21 +47,17 @@ function saveThemeBackup(data) {
     }
 }
 
-// Lọc ra các kênh hợp lệ để trang trí (TUYỆT ĐỐI BỎ QUA Category / Danh mục & kênh tạo phòng tạm)
 function getDecoratableChannels(guild) {
     return Array.from(guild.channels.cache.values()).filter(ch => {
         if (ch.type === ChannelType.GuildCategory) return false;
         const isTextOrForum = ch.type === ChannelType.GuildText || ch.type === ChannelType.GuildAnnouncement || ch.type === ChannelType.GuildForum;
         const isVoice = ch.type === ChannelType.GuildVoice || ch.type === ChannelType.GuildStageVoice;
         if (!isTextOrForum && !isVoice) return false;
-
-        // Bỏ qua phòng tạo voice tự động kiểu "➕┃Tạo phòng"
         if (ch.name.includes("Tạo phòng") || ch.name.startsWith("➕")) return false;
         return true;
     });
 }
 
-// Chụp ảnh tên gốc hiện tại nếu chưa có backup
 function ensureDefaultBackup(channels) {
     const existing = loadThemeBackup();
     if (existing && existing.channels && Object.keys(existing.channels).length > 0) {
@@ -85,7 +80,6 @@ function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-// Chạy hàng đợi đổi tên kênh an toàn (cách nhau 1.2s/kênh để tránh Discord Rate Limit)
 async function runChannelRenameQueue(guild, renamePlan, reportChannel, finishText) {
     isThemeJobRunning = true;
     let updatedCount = 0;
@@ -114,7 +108,6 @@ async function runChannelRenameQueue(guild, renamePlan, reportChannel, finishTex
     }
 }
 
-// Hàm chính: Đổi chủ đề hoặc khôi phục mặc định
 async function applyServerTheme({ guild, themeName, fontStyle = "default", customNotes = "", reportChannel }) {
     if (isThemeJobRunning) {
         return "⏳ Từ từ sếp ơi, em đang chạy dở đợt đổi chủ đề trước, đợi tầm 20 giây xong rồi đổi tiếp nha.";
@@ -126,7 +119,6 @@ async function applyServerTheme({ guild, themeName, fontStyle = "default", custo
     const backup = ensureDefaultBackup(channels);
     const isResetDefault = /^(default|mặc\s*định|gốc|ban\s*đầu|cũ|bình\s*thường)$/i.test(themeName.trim());
 
-    // TRƯỜNG HỢP 1: KHÔI PHỤC VỀ CHỦ ĐỀ MẶC ĐỊNH BAN ĐẦU
     if (isResetDefault) {
         const plan = [];
         for (const ch of channels) {
@@ -147,7 +139,6 @@ async function applyServerTheme({ guild, themeName, fontStyle = "default", custo
         return `🔄 Đang trả lại nguyên bản **${plan.length}** kênh về **chủ đề mặc định** (mất khoảng ${Math.ceil(plan.length * 1.2)} giây)...`;
     }
 
-    // TRƯỜNG HỢP 2: SÁNG TẠO CHỦ ĐỀ MỚI BẰNG GEMINI
     const baseList = channels.map(ch => ({
         id: ch.id,
         type: (ch.type === ChannelType.GuildVoice || ch.type === ChannelType.GuildStageVoice) ? "voice" : "text",
@@ -160,18 +151,18 @@ NHIỆM VỤ: Đổi tên danh sách kênh dưới đây sang chủ đề **"${t
 
 QUY TẮC BẮT BUỘC:
 1. KHÔNG đổi nghĩa gốc của kênh (ví dụ "CHAT・CHUNG" vẫn là "CHAT・CHUNG", "rủ・chơi・game" vẫn là "rủ・chơi・game", "Phòng 1" vẫn là "Phòng 1").
-2. Với kênh dạng \`┃「icon」tên・kênh\` hoặc \`╰「icon」tên・kênh\`: giữ nguyên khung \`┃「...」\` hoặc \`╰「...」\` và dấu \`・\`, chỉ thay icon bên trong \`「 」\` bằng icon cực hợp chủ đề **"${themeName}"** (và hợp chức năng kênh). Nếu muốn trang trí thêm thì có thể thêm 1 icon nhỏ ở cuối.
-3. Với kênh trơn không có khung (như \`anti-raid\`): giữ nguyên hoặc chỉ gắn nhẹ 1 icon chủ đề nếu hợp, không phá cấu trúc.
-4. Với kênh voice dạng \`🎄 Phòng 1 🎄\` hoặc \`Phòng 1\`: bọc 2 đầu bằng 2 icon chủ đề **"${themeName}"** (ví dụ: \`🎃 Phòng 1 🎃\` hoặc \`🏮 Phòng 1 🏮\`).
-5. Trả về DUY NHẤT một mảng JSON hợp lệ (không markdown \`\`\`json, không giải thích thêm) theo mẫu:
-[{"id":"123","name":"tên_mới"}]
+2. Với kênh dạng \`┃「icon」tên・kênh\` hoặc \`╰「icon」tên・kênh\`: giữ nguyên khung \`┃「...」\` hoặc \`╰「...」\` và dấu \`・\`, chỉ thay icon bên trong \`「 」\` bằng icon cực hợp chủ đề **"${themeName}"** (và hợp chức năng kênh).
+3. Với kênh trơn không có khung (như \`anti-raid\`): giữ nguyên tên, không phá cấu trúc.
+4. Với kênh voice dạng \`🎄 Phòng 1 🎄\` hoặc \`Phòng 1\`: bọc 2 đầu bằng 2 icon chủ đề **"${themeName}"** (ví dụ: \`🎅 Phòng 1 🎅\` hoặc \`🎁 Phòng 1 🎁\`).
+5. Trả về một mảng JSON hợp lệ gồm các object \`{"id": "...", "name": "..."}\` tương ứng đúng với từng kênh đầu vào.
 `.trim();
 
     const aiRes = await askGeminiWithTools({
         systemPrompt: themePrompt,
         userPrompt: JSON.stringify(baseList),
-        maxTokens: 1600,
-        temperature: 0.85
+        maxTokens: 4096,
+        temperature: 0.8,
+        jsonMode: true
     });
 
     if (!aiRes?.text) {
@@ -180,22 +171,27 @@ QUY TẮC BẮT BUỘC:
 
     let parsedPlan = [];
     try {
-        const jsonStr = aiRes.text.replace(/```json/gi, "").replace(/```/g, "").trim();
-        const rawArr = JSON.parse(jsonStr);
+        // Trích xuất chính xác mảng JSON [...] kể cả khi có ký tự thừa bao quanh
+        const startIdx = aiRes.text.indexOf("[");
+        const endIdx = aiRes.text.lastIndexOf("]");
+        if (startIdx === -1 || endIdx === -1) throw new Error("Không tìm thấy mảng JSON");
+
+        const cleanJson = aiRes.text.slice(startIdx, endIdx + 1);
+        const rawArr = JSON.parse(cleanJson);
+
         if (Array.isArray(rawArr)) {
             parsedPlan = rawArr
                 .filter(item => item && item.id && item.name)
                 .map(item => {
                     let finalName = String(item.name).trim();
                     if (fontStyle && fontStyle !== "default") {
-                        // Chỉ đổi font phần chữ Latin, giữ nguyên emoji và ký tự khung
                         finalName = finalName.replace(/[A-Za-z0-9]+/g, word => applyCustomFont(word, fontStyle));
                     }
                     return { id: String(item.id), newName: finalName };
                 });
         }
     } catch (err) {
-        console.error("⚠️ Lỗi parse JSON đổi chủ đề:", err, aiRes.text);
+        console.error("⚠️ Lỗi parse JSON đổi chủ đề:", err.message, "\nRaw AI:", aiRes.text);
         return "❌ Lỗi xử lý danh sách tên kênh mới, sếp thử lại giúp em nhé.";
     }
 
