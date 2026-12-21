@@ -1,5 +1,6 @@
 const fs = require("fs");
 const path = require("path");
+const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require("discord.js");
 const { loadData, loadEventsData, formatBirthday } = require("./db");
 const { getUserLevelProfile, getRequiredExpForNextLevel } = require("./levelManager");
 
@@ -72,7 +73,6 @@ function saveSlangStats(stats) {
     } catch (_) {}
 }
 
-// Tính thời điểm được phép hóng chuyện tiếp theo: ngẫu nhiên từ 12 tiếng đến 60 tiếng (1-2 lần/ngày hoặc 2-3 ngày/lần)
 function scheduleNextAmbientTime(replyText) {
     const stats = loadSlangStats();
     const minHours = 12;
@@ -530,7 +530,7 @@ function handleVoiceLockEnforcement(oldState, newState) {
 }
 
 // ==========================================
-// 5. XUẤT ẢNH & DỮ LIỆU SỐNG TOÀN SERVER
+// 5. XUẤT ẢNH PROFILE & HIỂN THỊ AVATAR KIỂU DYNO
 // ==========================================
 async function refreshSingleDiscordUrl(url) {
     if (!url) return null;
@@ -574,6 +574,45 @@ async function fetchUserProfilePhoto(guild, userId) {
     } catch (_) {}
 
     return null;
+}
+
+function buildAvatarEmbedCard(titleName, avatarUrl) {
+    const embed = new EmbedBuilder()
+        .setTitle(titleName)
+        .setColor(0x2B2D31)
+        .setImage(avatarUrl);
+
+    const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+            .setLabel("Open avatar in browser")
+            .setStyle(ButtonStyle.Link)
+            .setURL(avatarUrl)
+    );
+
+    return { embeds: [embed], components: [row] };
+}
+
+async function resolveUserAvatarCard(guild, userId) {
+    const member = await guild.members.fetch(userId).catch(() => null);
+    if (member) {
+        const avatarUrl = member.displayAvatarURL({ size: 1024, forceStatic: false });
+        const titleName = member.user.username || member.displayName;
+        return buildAvatarEmbedCard(titleName, avatarUrl);
+    }
+
+    const user = await guild.client.users.fetch(userId).catch(() => null);
+    if (user) {
+        const avatarUrl = user.displayAvatarURL({ size: 1024, forceStatic: false });
+        return buildAvatarEmbedCard(user.username, avatarUrl);
+    }
+
+    return null;
+}
+
+function resolveServerAvatarCard(guild) {
+    const iconUrl = guild.iconURL({ size: 1024, forceStatic: false });
+    if (!iconUrl) return null;
+    return buildAvatarEmbedCard(guild.name, iconUrl);
 }
 
 async function buildFullServerKnowledge(guild, targetUserIds, includeTraffic = false) {
@@ -837,7 +876,6 @@ async function handleAiConversation(message, client) {
         }
     }
 
-    // Giãn cách tự hóng chuyện ở #chat-chung: chỉ 1-2 lần/ngày hoặc 2-3 ngày/lần (12h -> 60h/lần)
     const now = Date.now();
     const currentStats = loadSlangStats();
     const isGeneralChat = message.channel.id === GENERAL_CHAT_CHANNEL_ID;
@@ -930,7 +968,7 @@ async function handleAiConversation(message, client) {
         }
     }
 
-    // 2) QUY TẮC XƯNG HÔ RIÊNG THEO ROLE & ĐẠI CA (ƯU TIÊN YÊU CẦU RIÊNG CỦA ADMIN)
+    // 2) QUY TẮC XƯNG HÔ RIÊNG THEO ROLE & ĐẠI CA
     let personaRule = `Xưng "tôi" hoặc "thầy", gọi người nhắn là "ông", "bà" hoặc "bro" cực kỳ thoải mái như bạn bè cùng server.`;
     if (isBoss) {
         personaRule = `Người nhắn là ĐẠI CA (ID:${BOSS_ID}). Mặc định xưng "em", gọi "đại ca" (gọn gàng, thân thiết, CẤM gọi bro). Nếu Đại ca có quy định gọi kiểu khác trong [TRÍ NHỚ TRAINING] hoặc vừa yêu cầu trong chat thì gọi đúng theo ý Đại ca.`;
@@ -974,7 +1012,7 @@ ${memoryContext}
         return true;
     }
 
-    // 4) CHẾ ĐỘ CHAT THƯỜNG, HÓNG CHUYỆN NGẪU NHIÊN, TRA CỨU VÀO/OUT SERVER, XUẤT ẢNH & LỆNH ADMIN
+    // 4) CHẾ ĐỘ CHAT THƯỜNG, HIỆN AVATAR, HÓNG CHUYỆN, TRA CỨU VÀO/OUT, XUẤT ẢNH & LỆNH ADMIN
     let recentCollection = message.channel.messages.cache.last(6);
     if (!recentCollection || recentCollection.length < 2) {
         const fetched = await message.channel.messages.fetch({ limit: 6 }).catch(() => null);
@@ -1020,14 +1058,17 @@ ${memoryContext}
 Bạn là "Thầy" — một thành viên Gen Z thực thụ trong server Discord "${message.guild.name}", KHÔNG phải trợ lý ảo AI.
 CÁCH NHẮN TIN (BẮT BUỘC):
 - Nhắn CỰC NGẮN như người thật gõ phím trên Discord (thường chỉ 2-12 từ, tỉnh bơ, cộc lốc, bỏ chủ ngữ khi thoải mái; riêng khi liệt kê danh sách người vào/out server thì kể đủ tên + giờ rõ ràng).
-- CẤM TIỆT spam icon cười ":)))", "=)))", ":))", "=))" ở cuối câu (nói chuyện mặt lạnh/tỉnh bơ mới ngầu, không tự cười vào câu của mình).
+- CẤM TIỆT spam icon cười ":)))", "=)))", ":))", "=))" ở cuối câu.
 - CẤM TIỆT lặp đi lặp lại câu "Chưa được khôn" một cách máy móc.
 - CẤM TIỆT kính ngữ sến súa ("Dạ thưa ngài", "ạ", "vâng ạ"). Chỉ lễ phép gọn gàng khi nói với Đại ca / Hoàng Đế.
 - ${personaRule}
 - Văn hóa & tiếng lóng quen thuộc của server: ${slangList}. Dùng tiết chế, đúng ngữ cảnh.
 - Vibe cách nói chuyện của người đang nhắn: ${userVibeSamples}.
 - Tra cứu người vào/out server: Đối chiếu chính xác thời gian từ mục [NHẬT KÝ VÀO / OUT SERVER] để trả lời đúng ai vào/out hôm nay, hôm qua, vừa nãy hay khung giờ được hỏi.
-- Xuất ảnh profile: Nếu được hỏi xin/xem ảnh của thành viên nào, chèn [[SEND_PHOTO:USER_ID]] ở cuối câu.
+- Hiện Avatar Discord (khác với ảnh profile):
+  + Nếu được hỏi xem/lấy/hiện avatar (avt) của một thành viên (hoặc avatar của chính người hỏi), chèn [[SHOW_AVATAR:USER_ID]] ở cuối câu (chỉ cần câu dẫn siêu ngắn hoặc để trống nếu chỉ xuất thẻ).
+  + Nếu được hỏi xem/lấy/hiện avatar server (avt nhóm/máy chủ), chèn [[SHOW_SERVER_AVATAR]] ở cuối câu.
+- Xuất ảnh profile Sảnh Danh Vọng: Nếu được hỏi xin/xem ảnh thật trong hồ sơ sảnh danh vọng của thành viên nào, chèn [[SEND_PHOTO:USER_ID]] ở cuối câu.
 - ${modPermissionPrompt}
 
 [TRÍ NHỚ TRAINING]:
@@ -1059,12 +1100,31 @@ ${fullKnowledge}
     let finalReplyText = aiResponse;
     let photoAttachmentUrl = null;
     let modActionResult = null;
+    let avatarCardPayload = null;
 
     const modMatch = finalReplyText.match(/\[\[MOD:([^\]]+)\]\]/);
     if (modMatch) {
         finalReplyText = finalReplyText.replace(/\[\[MOD:[^\]]+\]\]/g, "").trim();
         if (isHoangDe) {
             modActionResult = await executeAdminAction(message.guild, modMatch[1], message.member);
+        }
+    }
+
+    const serverAvatarMatch = finalReplyText.match(/\[\[SHOW_SERVER_AVATAR\]\]/i);
+    if (serverAvatarMatch) {
+        finalReplyText = finalReplyText.replace(/\[\[SHOW_SERVER_AVATAR\]\]/gi, "").trim();
+        avatarCardPayload = resolveServerAvatarCard(message.guild);
+        if (!avatarCardPayload) {
+            finalReplyText = isBoss ? "server mình chưa đặt avatar đại ca ơi" : "server chưa đặt avatar";
+        }
+    }
+
+    const userAvatarMatch = finalReplyText.match(/\[\[SHOW_AVATAR:(\d+)\]\]/i);
+    if (userAvatarMatch) {
+        finalReplyText = finalReplyText.replace(/\[\[SHOW_AVATAR:\d+\]\]/gi, "").trim();
+        avatarCardPayload = await resolveUserAvatarCard(message.guild, userAvatarMatch[1]);
+        if (!avatarCardPayload) {
+            finalReplyText = isBoss ? "em không tìm thấy avatar người này đại ca ơi" : "không tìm thấy avatar người này";
         }
     }
 
@@ -1083,18 +1143,24 @@ ${fullKnowledge}
         finalReplyText = finalReplyText ? `${finalReplyText}\n${modActionResult}` : modActionResult;
     }
 
-    if (!finalReplyText && !photoAttachmentUrl) return false;
+    if (!finalReplyText && !photoAttachmentUrl && !avatarCardPayload) return false;
 
-    // Nếu là câu hóng chuyện ngẫu nhiên, khóa lịch cho lần tiếp theo từ 12h đến 60h tới & ghi nhớ để tránh lặp
     if (isAmbientChime) {
         scheduleNextAmbientTime(finalReplyText);
     }
 
     const replyPayload = {
-        content: finalReplyText.slice(0, 1900),
         allowedMentions: { repliedUser: false }
     };
-    if (photoAttachmentUrl) {
+
+    if (finalReplyText) {
+        replyPayload.content = finalReplyText.slice(0, 1900);
+    }
+
+    if (avatarCardPayload) {
+        replyPayload.embeds = avatarCardPayload.embeds;
+        replyPayload.components = avatarCardPayload.components;
+    } else if (photoAttachmentUrl) {
         replyPayload.files = [{ attachment: photoAttachmentUrl, name: "profile.png" }];
     }
 
