@@ -67,13 +67,11 @@ function getDecoratableChannels(guild) {
         const isVoice = ch.type === ChannelType.GuildVoice || ch.type === ChannelType.GuildStageVoice;
         if (!isTextOrForum && !isVoice) return false;
 
-        // Bỏ qua toàn bộ kênh nằm trong các danh mục ngoại lệ
         const parentName = (ch.parent?.name || "").toLowerCase();
         if (EXCLUDED_CATEGORY_KEYWORDS.some(keyword => parentName.includes(keyword))) {
             return false;
         }
 
-        // Bỏ qua kênh tạo phòng voice tạm & kênh đếm số tự động
         if (/thành viên:|trong phòng thoại:|tạo phòng|ticket-/i.test(ch.name) || ch.name.startsWith("➕")) {
             return false;
         }
@@ -112,7 +110,6 @@ function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-// Đổi tên từng kênh với timeout riêng (nếu 1 kênh bị Discord Rate Limit 10 phút thì bỏ qua ngay để đổi các kênh khác trước)
 async function safeRenameChannel(ch, nextName) {
     return new Promise((resolve) => {
         let settled = false;
@@ -158,8 +155,7 @@ async function runChannelRenameQueue(guild, renamePlan, reportChannel, finishTex
             const status = await safeRenameChannel(ch, nextName);
             if (status === "OK") {
                 updatedCount++;
-                // Báo tiến độ mỗi 20 kênh để đại ca nắm được
-                if (reportChannel && updatedCount % 20 === 0 && i < renamePlan.length - 1) {
+                if (reportChannel && updatedCount % 15 === 0 && i < renamePlan.length - 1) {
                     await reportChannel.send(`⏳ Đã đổi xong **${updatedCount}/${renamePlan.length}** kênh, đang chạy nốt phần còn lại...`).catch(() => {});
                 }
                 await sleep(2200);
@@ -180,6 +176,7 @@ async function runChannelRenameQueue(guild, renamePlan, reportChannel, finishTex
     }
 }
 
+// Hỗ trợ chuẩn tất cả ký tự khung của server: 『...』, 「...」, ╰🌸..., ┃🎁..., ╰๑...๑
 function buildDecoratedName(originalName, isVoice, iconPack, fontStyle) {
     const {
         chat = "🎄",
@@ -189,6 +186,12 @@ function buildDecoratedName(originalName, isVoice, iconPack, fontStyle) {
         general = ["⛄", "🦌", "🔔", "🕯️", "❄️", "🎊"]
     } = iconPack;
 
+    const lower = originalName.toLowerCase();
+    let chosenIcon = general[Math.floor(Math.random() * general.length)];
+    if (/chat|chung|link|tarot|nối|welcome|goodbye|donate|boost/.test(lower)) chosenIcon = chat;
+    else if (/game|valorant|tft|line|id|event|sảnh|bảng|rules/.test(lower)) chosenIcon = game;
+    else if (/bot|spam|mic|news|ticket/.test(lower)) chosenIcon = bot;
+
     let result = originalName;
 
     if (isVoice) {
@@ -197,17 +200,18 @@ function buildDecoratedName(originalName, isVoice, iconPack, fontStyle) {
             .replace(/[\p{Extended_Pictographic}\uFE0F\s]+$/gu, "")
             .trim() || originalName;
         result = `${voice} ${coreVoice} ${voice}`;
+    } else if (/『[^』]+』/.test(originalName)) {
+        // Kênh dùng ngoặc kép vuông 『...』 (như ╰『🎁』give・event)
+        result = originalName.replace(/『[^』]+』/, `『${chosenIcon}』`);
     } else if (/「[^」]+」/.test(originalName)) {
-        const lower = originalName.toLowerCase();
-        let chosenIcon = general[Math.floor(Math.random() * general.length)];
-        if (/chat|chung|link|tarot|nối|welcome|goodbye|donate|boost/.test(lower)) chosenIcon = chat;
-        else if (/game|valorant|tft|line|id|event|sảnh|bảng/.test(lower)) chosenIcon = game;
-        else if (/bot|spam|mic|news/.test(lower)) chosenIcon = bot;
-
+        // Kênh dùng ngoặc đơn 「...」
         result = originalName.replace(/「[^」]+」/, `「${chosenIcon}」`);
-    } else if (/^[┃╰]\s*[\p{Extended_Pictographic}\uFE0F]+/u.test(originalName)) {
-        const randomIcon = general[Math.floor(Math.random() * general.length)];
-        result = originalName.replace(/^([┃╰]\s*)[\p{Extended_Pictographic}\uFE0F]+/u, `$1${randomIcon}`);
+    } else if (/^([┃╰╭│]\s*)[\p{Extended_Pictographic}\uFE0F]+/u.test(originalName)) {
+        // Kênh dạng ╰🌸.welcome, ╰🍬.goodbye, ┃🎁boost, ┃🎀donate
+        result = originalName.replace(/^([┃╰╭│]\s*)[\p{Extended_Pictographic}\uFE0F]+/u, `$1${chosenIcon}`);
+    } else if (/^([┃╰╭│]\s*)๑([^๑]+)๑$/.test(originalName)) {
+        // Kênh dạng ╰๑HBV★RULES๑, ╰๑ticket๑ -> đổi thành ╰🎄HBV★RULES🎄
+        result = originalName.replace(/^([┃╰╭│]\s*)๑([^๑]+)๑$/, `$1${chosenIcon}$2${chosenIcon}`);
     }
 
     if (fontStyle && fontStyle !== "default") {
@@ -272,7 +276,6 @@ async function applyServerTheme({ guild, themeName, fontStyle = "default", custo
         } catch (_) {}
     }
 
-    // Chỉ xếp hàng những kênh thực sự cần đổi tên (bỏ qua kênh đã đúng tên rồi)
     const parsedPlan = channels
         .map(ch => {
             const isVoice = ch.type === ChannelType.GuildVoice || ch.type === ChannelType.GuildStageVoice;
