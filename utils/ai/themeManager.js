@@ -12,7 +12,9 @@ const EXCLUDED_CATEGORY_KEYWORDS = [
     "nhacuatui",
     "nhà của tui",
     "admin setting",
-    "lưu trữ"
+    "lưu trữ",
+    "hỗ trợ tickets",
+    "ticket"
 ];
 
 const FONT_MAPS = {
@@ -65,14 +67,14 @@ function getDecoratableChannels(guild) {
         const isVoice = ch.type === ChannelType.GuildVoice || ch.type === ChannelType.GuildStageVoice;
         if (!isTextOrForum && !isVoice) return false;
 
-        // Bỏ qua toàn bộ kênh nằm trong 5 danh mục ngoại lệ
+        // Bỏ qua toàn bộ kênh nằm trong các danh mục ngoại lệ
         const parentName = (ch.parent?.name || "").toLowerCase();
         if (EXCLUDED_CATEGORY_KEYWORDS.some(keyword => parentName.includes(keyword))) {
             return false;
         }
 
         // Bỏ qua kênh tạo phòng voice tạm & kênh đếm số tự động
-        if (/thành viên:|trong phòng thoại:|tạo phòng/i.test(ch.name) || ch.name.startsWith("➕")) {
+        if (/thành viên:|trong phòng thoại:|tạo phòng|ticket-/i.test(ch.name) || ch.name.startsWith("➕")) {
             return false;
         }
 
@@ -83,7 +85,6 @@ function getDecoratableChannels(guild) {
 function ensureDefaultBackup(channels) {
     const existing = loadThemeBackup();
     if (existing && existing.channels && Object.keys(existing.channels).length > 0) {
-        // Bổ sung thêm các kênh mới nếu trước đó chưa nằm trong backup
         let added = false;
         for (const ch of channels) {
             if (!existing.channels[ch.id]) {
@@ -111,25 +112,60 @@ function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+// Đổi tên từng kênh với timeout riêng (nếu 1 kênh bị Discord Rate Limit 10 phút thì bỏ qua ngay để đổi các kênh khác trước)
+async function safeRenameChannel(ch, nextName) {
+    return new Promise((resolve) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+            if (!settled) {
+                settled = true;
+                resolve("RATE_LIMITED");
+            }
+        }, 4500);
+
+        ch.setName(nextName, "Đổi chủ đề server bởi AI Thầy")
+            .then(() => {
+                if (!settled) {
+                    settled = true;
+                    clearTimeout(timer);
+                    resolve("OK");
+                }
+            })
+            .catch((err) => {
+                if (!settled) {
+                    settled = true;
+                    clearTimeout(timer);
+                    console.warn(`⚠️ Lỗi đổi kênh ${ch.name}:`, err.message);
+                    resolve("ERROR");
+                }
+            });
+    });
+}
+
 async function runChannelRenameQueue(guild, renamePlan, reportChannel, finishText) {
     isThemeJobRunning = true;
     let updatedCount = 0;
-    let failedCount = 0;
+    let rateLimitedCount = 0;
 
     try {
-        for (const item of renamePlan) {
+        for (let i = 0; i < renamePlan.length; i++) {
+            const item = renamePlan[i];
             const ch = guild.channels.cache.get(item.id);
             if (!ch) continue;
             const nextName = item.newName.slice(0, 100);
             if (ch.name === nextName) continue;
 
-            try {
-                await ch.setName(nextName, "Đổi chủ đề server bởi AI Thầy");
+            const status = await safeRenameChannel(ch, nextName);
+            if (status === "OK") {
                 updatedCount++;
-                await sleep(1200);
-            } catch (err) {
-                failedCount++;
-                console.warn(`⚠️ Không đổi được tên kênh ${ch.name}:`, err.message);
+                // Báo tiến độ mỗi 20 kênh để đại ca nắm được
+                if (reportChannel && updatedCount % 20 === 0 && i < renamePlan.length - 1) {
+                    await reportChannel.send(`⏳ Đã đổi xong **${updatedCount}/${renamePlan.length}** kênh, đang chạy nốt phần còn lại...`).catch(() => {});
+                }
+                await sleep(2200);
+            } else if (status === "RATE_LIMITED") {
+                rateLimitedCount++;
+                await sleep(800);
             }
         }
     } finally {
@@ -137,8 +173,10 @@ async function runChannelRenameQueue(guild, renamePlan, reportChannel, finishTex
     }
 
     if (reportChannel) {
-        const failNote = failedCount > 0 ? ` (${failedCount} kênh bị thiếu quyền)` : "";
-        await reportChannel.send(`${finishText} (**${updatedCount}** kênh đã cập nhật${failNote}).`).catch(() => {});
+        const limitNote = rateLimitedCount > 0
+            ? `\n⚠️ Có **${rateLimitedCount}** kênh vừa bị đổi 2 lần liên tiếp nên Discord khóa tạm 10 phút — lát nữa đại ca gõ lại lệnh này để em quét nốt mấy kênh đó nhé!`
+            : "";
+        await reportChannel.send(`${finishText} (**${updatedCount}/${renamePlan.length}** kênh đã cập nhật).${limitNote}`).catch(() => {});
     }
 }
 
@@ -164,11 +202,10 @@ function buildDecoratedName(originalName, isVoice, iconPack, fontStyle) {
         let chosenIcon = general[Math.floor(Math.random() * general.length)];
         if (/chat|chung|link|tarot|nối|welcome|goodbye|donate|boost/.test(lower)) chosenIcon = chat;
         else if (/game|valorant|tft|line|id|event|sảnh|bảng/.test(lower)) chosenIcon = game;
-        else if (/bot|spam|mic|news|ticket/.test(lower)) chosenIcon = bot;
+        else if (/bot|spam|mic|news/.test(lower)) chosenIcon = bot;
 
         result = originalName.replace(/「[^」]+」/, `「${chosenIcon}」`);
     } else if (/^[┃╰]\s*[\p{Extended_Pictographic}\uFE0F]+/u.test(originalName)) {
-        // Hỗ trợ cả các kênh dạng ┃🎁boost hoặc ╰🎀donate (không có dấu ngoặc 「」)
         const randomIcon = general[Math.floor(Math.random() * general.length)];
         result = originalName.replace(/^([┃╰]\s*)[\p{Extended_Pictographic}\uFE0F]+/u, `$1${randomIcon}`);
     }
@@ -187,7 +224,7 @@ async function applyServerTheme({ guild, themeName, fontStyle = "default", custo
     }
 
     if (isThemeJobRunning) {
-        return "⏳ Từ từ đại ca ơi, em đang chạy dở đợt đổi chủ đề trước, đợi tầm 20 giây xong rồi đổi tiếp nha.";
+        return "⏳ Từ từ đại ca ơi, em đang chạy dở đợt đổi chủ đề trước, đợi em báo xong rồi đổi tiếp nha.";
     }
 
     const channels = getDecoratableChannels(guild);
@@ -213,7 +250,7 @@ async function applyServerTheme({ guild, themeName, fontStyle = "default", custo
         saveThemeBackup(backup);
 
         runChannelRenameQueue(guild, plan, reportChannel, "✅ Đã khôi phục xong toàn bộ tên kênh về **chủ đề mặc định** ban đầu");
-        return `🔄 Đang trả lại nguyên bản **${plan.length}** kênh về **chủ đề mặc định** (mất khoảng ${Math.ceil(plan.length * 1.2)} giây)...`;
+        return `🔄 Đang trả lại nguyên bản **${plan.length}** kênh về **chủ đề mặc định** (mất khoảng ${Math.ceil(plan.length * 2.2)} giây)...`;
     }
 
     const aiRes = await askGeminiWithTools({
@@ -235,20 +272,28 @@ async function applyServerTheme({ guild, themeName, fontStyle = "default", custo
         } catch (_) {}
     }
 
-    const parsedPlan = channels.map(ch => {
-        const isVoice = ch.type === ChannelType.GuildVoice || ch.type === ChannelType.GuildStageVoice;
-        const baseName = backup.channels[ch.id] || ch.name;
-        return {
-            id: ch.id,
-            newName: buildDecoratedName(baseName, isVoice, iconPack, fontStyle)
-        };
-    });
+    // Chỉ xếp hàng những kênh thực sự cần đổi tên (bỏ qua kênh đã đúng tên rồi)
+    const parsedPlan = channels
+        .map(ch => {
+            const isVoice = ch.type === ChannelType.GuildVoice || ch.type === ChannelType.GuildStageVoice;
+            const baseName = backup.channels[ch.id] || ch.name;
+            return {
+                id: ch.id,
+                currentName: ch.name,
+                newName: buildDecoratedName(baseName, isVoice, iconPack, fontStyle)
+            };
+        })
+        .filter(item => item.currentName !== item.newName);
+
+    if (parsedPlan.length === 0) {
+        return `✅ Toàn bộ kênh trong server đều đã mang chủ đề **${themeName}** rồi đại ca ơi!`;
+    }
 
     backup.currentTheme = themeName;
     saveThemeBackup(backup);
 
     runChannelRenameQueue(guild, parsedPlan, reportChannel, `🎨 Đã trang trí xong chủ đề **${themeName}**`);
-    return `✨ Đang thay áo mới **chủ đề ${themeName}** cho **${parsedPlan.length}** kênh (giữ nguyên danh mục & 5 khu vực riêng, xong sau ~${Math.ceil(parsedPlan.length * 1.2)} giây)...`;
+    return `✨ Đang thay áo mới **chủ đề ${themeName}** cho **${parsedPlan.length}** kênh (giữ nguyên danh mục & 6 khu vực riêng, xong sau ~${Math.ceil(parsedPlan.length * 2.2)} giây)...`;
 }
 
 module.exports = { applyServerTheme };
