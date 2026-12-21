@@ -1,9 +1,19 @@
 const fs = require("fs");
-const { ChannelType } = require("discord.js");
+const { ChannelType, PermissionFlagsBits } = require("discord.js");
 const { THEME_BACKUP_FILE_PATH } = require("./config");
 const { askGeminiWithTools } = require("./geminiClient");
 
 let isThemeJobRunning = false;
+
+// Danh sách các danh mục (Category) TUYỆT ĐỐI KHÔNG ĐỤNG VÀO
+const EXCLUDED_CATEGORY_KEYWORDS = [
+    "thống kê",
+    "drop acc",
+    "nhacuatui",
+    "nhà của tui",
+    "admin setting",
+    "lưu trữ"
+];
 
 const FONT_MAPS = {
     small_caps: {
@@ -50,10 +60,22 @@ function saveThemeBackup(data) {
 function getDecoratableChannels(guild) {
     return Array.from(guild.channels.cache.values()).filter(ch => {
         if (ch.type === ChannelType.GuildCategory) return false;
+
         const isTextOrForum = ch.type === ChannelType.GuildText || ch.type === ChannelType.GuildAnnouncement || ch.type === ChannelType.GuildForum;
         const isVoice = ch.type === ChannelType.GuildVoice || ch.type === ChannelType.GuildStageVoice;
         if (!isTextOrForum && !isVoice) return false;
-        if (ch.name.includes("Tạo phòng") || ch.name.startsWith("➕")) return false;
+
+        // Bỏ qua toàn bộ kênh nằm trong 5 danh mục ngoại lệ
+        const parentName = (ch.parent?.name || "").toLowerCase();
+        if (EXCLUDED_CATEGORY_KEYWORDS.some(keyword => parentName.includes(keyword))) {
+            return false;
+        }
+
+        // Bỏ qua kênh tạo phòng voice tạm & kênh đếm số tự động
+        if (/thành viên:|trong phòng thoại:|tạo phòng/i.test(ch.name) || ch.name.startsWith("➕")) {
+            return false;
+        }
+
         return true;
     });
 }
@@ -61,6 +83,15 @@ function getDecoratableChannels(guild) {
 function ensureDefaultBackup(channels) {
     const existing = loadThemeBackup();
     if (existing && existing.channels && Object.keys(existing.channels).length > 0) {
+        // Bổ sung thêm các kênh mới nếu trước đó chưa nằm trong backup
+        let added = false;
+        for (const ch of channels) {
+            if (!existing.channels[ch.id]) {
+                existing.channels[ch.id] = ch.name;
+                added = true;
+            }
+        }
+        if (added) saveThemeBackup(existing);
         return existing;
     }
 
@@ -83,6 +114,7 @@ function sleep(ms) {
 async function runChannelRenameQueue(guild, renamePlan, reportChannel, finishText) {
     isThemeJobRunning = true;
     let updatedCount = 0;
+    let failedCount = 0;
 
     try {
         for (const item of renamePlan) {
@@ -96,6 +128,7 @@ async function runChannelRenameQueue(guild, renamePlan, reportChannel, finishTex
                 updatedCount++;
                 await sleep(1200);
             } catch (err) {
+                failedCount++;
                 console.warn(`⚠️ Không đổi được tên kênh ${ch.name}:`, err.message);
             }
         }
@@ -104,11 +137,11 @@ async function runChannelRenameQueue(guild, renamePlan, reportChannel, finishTex
     }
 
     if (reportChannel) {
-        await reportChannel.send(`${finishText} (**${updatedCount}** kênh đã cập nhật).`).catch(() => {});
+        const failNote = failedCount > 0 ? ` (${failedCount} kênh bị thiếu quyền)` : "";
+        await reportChannel.send(`${finishText} (**${updatedCount}** kênh đã cập nhật${failNote}).`).catch(() => {});
     }
 }
 
-// Tự động thay icon trong khung 「...」 hoặc bọc 2 đầu voice mà vẫn giữ nguyên cấu trúc kênh gốc
 function buildDecoratedName(originalName, isVoice, iconPack, fontStyle) {
     const {
         chat = "🎄",
@@ -121,21 +154,23 @@ function buildDecoratedName(originalName, isVoice, iconPack, fontStyle) {
     let result = originalName;
 
     if (isVoice) {
-        // Bóc bỏ emoji cũ ở 2 đầu tên voice (ví dụ "🎄 Phòng 1 🎄" -> "Phòng 1")
         const coreVoice = originalName
             .replace(/^[\p{Extended_Pictographic}\uFE0F\s]+/gu, "")
             .replace(/[\p{Extended_Pictographic}\uFE0F\s]+$/gu, "")
             .trim() || originalName;
         result = `${voice} ${coreVoice} ${voice}`;
     } else if (/「[^」]+」/.test(originalName)) {
-        // Kênh có khung ┃「💬」CHAT・CHUNG hoặc ╰「😎」highlights
         const lower = originalName.toLowerCase();
         let chosenIcon = general[Math.floor(Math.random() * general.length)];
-        if (/chat|chung|link|tarot|nối/.test(lower)) chosenIcon = chat;
-        else if (/game|valorant|tft|line|id/.test(lower)) chosenIcon = game;
-        else if (/bot|spam|mic/.test(lower)) chosenIcon = bot;
+        if (/chat|chung|link|tarot|nối|welcome|goodbye|donate|boost/.test(lower)) chosenIcon = chat;
+        else if (/game|valorant|tft|line|id|event|sảnh|bảng/.test(lower)) chosenIcon = game;
+        else if (/bot|spam|mic|news|ticket/.test(lower)) chosenIcon = bot;
 
         result = originalName.replace(/「[^」]+」/, `「${chosenIcon}」`);
+    } else if (/^[┃╰]\s*[\p{Extended_Pictographic}\uFE0F]+/u.test(originalName)) {
+        // Hỗ trợ cả các kênh dạng ┃🎁boost hoặc ╰🎀donate (không có dấu ngoặc 「」)
+        const randomIcon = general[Math.floor(Math.random() * general.length)];
+        result = originalName.replace(/^([┃╰]\s*)[\p{Extended_Pictographic}\uFE0F]+/u, `$1${randomIcon}`);
     }
 
     if (fontStyle && fontStyle !== "default") {
@@ -146,8 +181,13 @@ function buildDecoratedName(originalName, isVoice, iconPack, fontStyle) {
 }
 
 async function applyServerTheme({ guild, themeName, fontStyle = "default", customNotes = "", reportChannel }) {
+    const botMember = guild.members.me || await guild.members.fetchMe().catch(() => null);
+    if (botMember && !botMember.permissions.has(PermissionFlagsBits.ManageChannels)) {
+        return "❌ Em chưa có quyền **Quản lý kênh (Manage Channels)** trong Cài đặt Server nên không sửa tên kênh được đại ca ơi!";
+    }
+
     if (isThemeJobRunning) {
-        return "⏳ Từ từ sếp ơi, em đang chạy dở đợt đổi chủ đề trước, đợi tầm 20 giây xong rồi đổi tiếp nha.";
+        return "⏳ Từ từ đại ca ơi, em đang chạy dở đợt đổi chủ đề trước, đợi tầm 20 giây xong rồi đổi tiếp nha.";
     }
 
     const channels = getDecoratableChannels(guild);
@@ -166,7 +206,7 @@ async function applyServerTheme({ guild, themeName, fontStyle = "default", custo
         }
 
         if (plan.length === 0) {
-            return "✅ Server đang ở sẵn chủ đề mặc định rồi sếp!";
+            return "✅ Server đang ở sẵn chủ đề mặc định rồi đại ca!";
         }
 
         backup.currentTheme = "default";
@@ -176,7 +216,6 @@ async function applyServerTheme({ guild, themeName, fontStyle = "default", custo
         return `🔄 Đang trả lại nguyên bản **${plan.length}** kênh về **chủ đề mặc định** (mất khoảng ${Math.ceil(plan.length * 1.2)} giây)...`;
     }
 
-    // Chỉ yêu cầu Gemini trả về bộ 8 emoji chủ đề siêu nhẹ (~80 tokens) -> nhanh < 1s, không bao giờ lỗi 503
     const aiRes = await askGeminiWithTools({
         systemPrompt: `Bạn là stylist trang trí Discord. Hãy chọn bộ emoji phù hợp nhất cho chủ đề "${themeName}" ${customNotes ? `(${customNotes})` : ""}. Trả về DUY NHẤT 1 dòng JSON đúng định dạng: {"chat":"emoji1","game":"emoji2","bot":"emoji3","voice":"emoji4","general":["emoji5","emoji6","emoji7","emoji8"]}`,
         userPrompt: `Tạo bộ emoji chủ đề: ${themeName}`,
@@ -209,7 +248,7 @@ async function applyServerTheme({ guild, themeName, fontStyle = "default", custo
     saveThemeBackup(backup);
 
     runChannelRenameQueue(guild, parsedPlan, reportChannel, `🎨 Đã trang trí xong chủ đề **${themeName}**`);
-    return `✨ Ok sếp! Đang thay áo mới **chủ đề ${themeName}** cho **${parsedPlan.length}** kênh (giữ nguyên tên danh mục, xong sau ~${Math.ceil(parsedPlan.length * 1.2)} giây)...`;
+    return `✨ Đang thay áo mới **chủ đề ${themeName}** cho **${parsedPlan.length}** kênh (giữ nguyên danh mục & 5 khu vực riêng, xong sau ~${Math.ceil(parsedPlan.length * 1.2)} giây)...`;
 }
 
 module.exports = { applyServerTheme };
