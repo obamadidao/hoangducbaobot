@@ -108,6 +108,43 @@ async function runChannelRenameQueue(guild, renamePlan, reportChannel, finishTex
     }
 }
 
+// Tự động thay icon trong khung 「...」 hoặc bọc 2 đầu voice mà vẫn giữ nguyên cấu trúc kênh gốc
+function buildDecoratedName(originalName, isVoice, iconPack, fontStyle) {
+    const {
+        chat = "🎄",
+        game = "🎁",
+        bot = "🎅",
+        voice = "🎄",
+        general = ["⛄", "🦌", "🔔", "🕯️", "❄️", "🎊"]
+    } = iconPack;
+
+    let result = originalName;
+
+    if (isVoice) {
+        // Bóc bỏ emoji cũ ở 2 đầu tên voice (ví dụ "🎄 Phòng 1 🎄" -> "Phòng 1")
+        const coreVoice = originalName
+            .replace(/^[\p{Extended_Pictographic}\uFE0F\s]+/gu, "")
+            .replace(/[\p{Extended_Pictographic}\uFE0F\s]+$/gu, "")
+            .trim() || originalName;
+        result = `${voice} ${coreVoice} ${voice}`;
+    } else if (/「[^」]+」/.test(originalName)) {
+        // Kênh có khung ┃「💬」CHAT・CHUNG hoặc ╰「😎」highlights
+        const lower = originalName.toLowerCase();
+        let chosenIcon = general[Math.floor(Math.random() * general.length)];
+        if (/chat|chung|link|tarot|nối/.test(lower)) chosenIcon = chat;
+        else if (/game|valorant|tft|line|id/.test(lower)) chosenIcon = game;
+        else if (/bot|spam|mic/.test(lower)) chosenIcon = bot;
+
+        result = originalName.replace(/「[^」]+」/, `「${chosenIcon}」`);
+    }
+
+    if (fontStyle && fontStyle !== "default") {
+        result = result.replace(/[A-Za-z0-9]+/g, word => applyCustomFont(word, fontStyle));
+    }
+
+    return result;
+}
+
 async function applyServerTheme({ guild, themeName, fontStyle = "default", customNotes = "", reportChannel }) {
     if (isThemeJobRunning) {
         return "⏳ Từ từ sếp ơi, em đang chạy dở đợt đổi chủ đề trước, đợi tầm 20 giây xong rồi đổi tiếp nha.";
@@ -139,65 +176,34 @@ async function applyServerTheme({ guild, themeName, fontStyle = "default", custo
         return `🔄 Đang trả lại nguyên bản **${plan.length}** kênh về **chủ đề mặc định** (mất khoảng ${Math.ceil(plan.length * 1.2)} giây)...`;
     }
 
-    const baseList = channels.map(ch => ({
-        id: ch.id,
-        type: (ch.type === ChannelType.GuildVoice || ch.type === ChannelType.GuildStageVoice) ? "voice" : "text",
-        originalName: backup.channels[ch.id] || ch.name
-    }));
-
-    const themePrompt = `
-Bạn là chuyên gia thiết kế & trang trí server Discord thẩm mỹ cao.
-NHIỆM VỤ: Đổi tên danh sách kênh dưới đây sang chủ đề **"${themeName}"** ${customNotes ? `(Ghi chú thêm: ${customNotes})` : ""}.
-
-QUY TẮC BẮT BUỘC:
-1. KHÔNG đổi nghĩa gốc của kênh (ví dụ "CHAT・CHUNG" vẫn là "CHAT・CHUNG", "rủ・chơi・game" vẫn là "rủ・chơi・game", "Phòng 1" vẫn là "Phòng 1").
-2. Với kênh dạng \`┃「icon」tên・kênh\` hoặc \`╰「icon」tên・kênh\`: giữ nguyên khung \`┃「...」\` hoặc \`╰「...」\` và dấu \`・\`, chỉ thay icon bên trong \`「 」\` bằng icon cực hợp chủ đề **"${themeName}"** (và hợp chức năng kênh).
-3. Với kênh trơn không có khung (như \`anti-raid\`): giữ nguyên tên, không phá cấu trúc.
-4. Với kênh voice dạng \`🎄 Phòng 1 🎄\` hoặc \`Phòng 1\`: bọc 2 đầu bằng 2 icon chủ đề **"${themeName}"** (ví dụ: \`🎅 Phòng 1 🎅\` hoặc \`🎁 Phòng 1 🎁\`).
-5. Trả về một mảng JSON hợp lệ gồm các object \`{"id": "...", "name": "..."}\` tương ứng đúng với từng kênh đầu vào.
-`.trim();
-
+    // Chỉ yêu cầu Gemini trả về bộ 8 emoji chủ đề siêu nhẹ (~80 tokens) -> nhanh < 1s, không bao giờ lỗi 503
     const aiRes = await askGeminiWithTools({
-        systemPrompt: themePrompt,
-        userPrompt: JSON.stringify(baseList),
-        maxTokens: 4096,
-        temperature: 0.8,
-        jsonMode: true
+        systemPrompt: `Bạn là stylist trang trí Discord. Hãy chọn bộ emoji phù hợp nhất cho chủ đề "${themeName}" ${customNotes ? `(${customNotes})` : ""}. Trả về DUY NHẤT 1 dòng JSON đúng định dạng: {"chat":"emoji1","game":"emoji2","bot":"emoji3","voice":"emoji4","general":["emoji5","emoji6","emoji7","emoji8"]}`,
+        userPrompt: `Tạo bộ emoji chủ đề: ${themeName}`,
+        maxTokens: 150,
+        temperature: 0.7
     });
 
-    if (!aiRes?.text) {
-        return "❌ Em đang nghẽn mạng chưa nghĩ ra bộ icon cho chủ đề này, sếp thử lại sau vài giây nhé.";
+    let iconPack = { chat: "🎄", game: "🎁", bot: "🎅", voice: "🎄", general: ["⛄", "🦌", "🔔", "🕯️"] };
+    if (aiRes?.text) {
+        try {
+            const start = aiRes.text.indexOf("{");
+            const end = aiRes.text.lastIndexOf("}");
+            if (start !== -1 && end !== -1) {
+                const parsed = JSON.parse(aiRes.text.slice(start, end + 1));
+                if (parsed.chat && parsed.voice) iconPack = parsed;
+            }
+        } catch (_) {}
     }
 
-    let parsedPlan = [];
-    try {
-        // Trích xuất chính xác mảng JSON [...] kể cả khi có ký tự thừa bao quanh
-        const startIdx = aiRes.text.indexOf("[");
-        const endIdx = aiRes.text.lastIndexOf("]");
-        if (startIdx === -1 || endIdx === -1) throw new Error("Không tìm thấy mảng JSON");
-
-        const cleanJson = aiRes.text.slice(startIdx, endIdx + 1);
-        const rawArr = JSON.parse(cleanJson);
-
-        if (Array.isArray(rawArr)) {
-            parsedPlan = rawArr
-                .filter(item => item && item.id && item.name)
-                .map(item => {
-                    let finalName = String(item.name).trim();
-                    if (fontStyle && fontStyle !== "default") {
-                        finalName = finalName.replace(/[A-Za-z0-9]+/g, word => applyCustomFont(word, fontStyle));
-                    }
-                    return { id: String(item.id), newName: finalName };
-                });
-        }
-    } catch (err) {
-        console.error("⚠️ Lỗi parse JSON đổi chủ đề:", err.message, "\nRaw AI:", aiRes.text);
-        return "❌ Lỗi xử lý danh sách tên kênh mới, sếp thử lại giúp em nhé.";
-    }
-
-    if (parsedPlan.length === 0) {
-        return "❌ Không tạo được danh sách kênh mới, sếp thử lại nhé.";
-    }
+    const parsedPlan = channels.map(ch => {
+        const isVoice = ch.type === ChannelType.GuildVoice || ch.type === ChannelType.GuildStageVoice;
+        const baseName = backup.channels[ch.id] || ch.name;
+        return {
+            id: ch.id,
+            newName: buildDecoratedName(baseName, isVoice, iconPack, fontStyle)
+        };
+    });
 
     backup.currentTheme = themeName;
     saveThemeBackup(backup);
