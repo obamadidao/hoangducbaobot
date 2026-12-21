@@ -1,6 +1,7 @@
 const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require("discord.js");
 const { loadData } = require("../db");
 const { PROFILE_STORAGE_ID, BOSS_ID, HOANG_DE_ROLE_ID } = require("./config");
+const { applyServerTheme } = require("./themeManager");
 
 const voiceLockMap = new Map();
 
@@ -46,24 +47,49 @@ function getGeminiToolDeclarations(isHoangDe) {
     ];
 
     if (isHoangDe) {
-        baseTools.push({
-            name: "moderate_member",
-            description: "Thực thi lệnh quản trị của Hoàng Đế/Đại ca: khóa mõm (timeout), mở mõm, đuổi/cấm vào voice, mở khóa voice, kick, ban, hoặc gỡ ban thành viên.",
-            parameters: {
-                type: "OBJECT",
-                properties: {
-                    action: {
-                        type: "STRING",
-                        enum: ["TIMEOUT", "UNTIMEOUT", "VOICE_KICK", "VOICE_UNLOCK", "KICK", "BAN", "UNBAN"],
-                        description: "Loại hành động quản trị."
+        baseTools.push(
+            {
+                name: "change_server_theme",
+                description: "Đổi chủ đề trang trí icon và font chữ cho toàn bộ kênh chat/voice trong server (không đổi danh mục), hoặc khôi phục về chủ đề default/mặc định.",
+                parameters: {
+                    type: "OBJECT",
+                    properties: {
+                        theme_name: {
+                            type: "STRING",
+                            description: "Tên chủ đề muốn đổi (ví dụ: 'Giáng sinh', 'Tết Nguyên Đán', 'Halloween', 'Trung thu', 'Mùa hè', hoặc 'default' nếu muốn trả về mặc định)."
+                        },
+                        font_style: {
+                            type: "STRING",
+                            enum: ["default", "small_caps", "bold_sans", "monospace"],
+                            description: "Kiểu font chữ áp dụng cho tên kênh nếu người dùng yêu cầu đổi font (mặc định là 'default')."
+                        },
+                        custom_notes: {
+                            type: "STRING",
+                            description: "Ghi chú tùy biến thêm từ người dùng (ví dụ: icon cụ thể muốn dùng)."
+                        }
                     },
-                    user_id: { type: "STRING", description: "Discord User ID mục tiêu." },
-                    minutes: { type: "INTEGER", description: "Số phút áp dụng (0 nếu không giới hạn thời gian hoặc mở khóa)." },
-                    reason: { type: "STRING", description: "Lý do ngắn gọn." }
-                },
-                required: ["action", "user_id"]
+                    required: ["theme_name"]
+                }
+            },
+            {
+                name: "moderate_member",
+                description: "Thực thi lệnh quản trị của Hoàng Đế/Đại ca: khóa mõm (timeout), mở mõm, đuổi/cấm vào voice, mở khóa voice, kick, ban, hoặc gỡ ban thành viên.",
+                parameters: {
+                    type: "OBJECT",
+                    properties: {
+                        action: {
+                            type: "STRING",
+                            enum: ["TIMEOUT", "UNTIMEOUT", "VOICE_KICK", "VOICE_UNLOCK", "KICK", "BAN", "UNBAN"],
+                            description: "Loại hành động quản trị."
+                        },
+                        user_id: { type: "STRING", description: "Discord User ID mục tiêu." },
+                        minutes: { type: "INTEGER", description: "Số phút áp dụng (0 nếu không giới hạn thời gian hoặc mở khóa)." },
+                        reason: { type: "STRING", description: "Lý do ngắn gọn." }
+                    },
+                    required: ["action", "user_id"]
+                }
             }
-        });
+        );
     }
 
     return baseTools;
@@ -167,7 +193,7 @@ async function executeModerateAction(guild, args, executorMember) {
     return null;
 }
 
-async function executeFunctionCalls(functionCalls, { guild, executorMember, isHoangDe, isBoss }) {
+async function executeFunctionCalls(functionCalls, { guild, channel, executorMember, isHoangDe, isBoss }) {
     const result = { extraText: "", avatarCard: null, photoUrl: null };
 
     for (const call of functionCalls) {
@@ -197,6 +223,17 @@ async function executeFunctionCalls(functionCalls, { guild, executorMember, isHo
             const photoUrl = await fetchUserProfilePhoto(guild, uid);
             if (photoUrl) result.photoUrl = photoUrl;
             else result.extraText = isBoss ? "bạn này chưa up ảnh đại ca ơi" : "chưa có ảnh trong sảnh danh vọng";
+        }
+
+        if (call.name === "change_server_theme" && isHoangDe) {
+            const themeStatus = await applyServerTheme({
+                guild,
+                themeName: args.theme_name || "default",
+                fontStyle: args.font_style || "default",
+                customNotes: args.custom_notes || "",
+                reportChannel: channel
+            });
+            if (themeStatus) result.extraText = result.extraText ? `${result.extraText}\n${themeStatus}` : themeStatus;
         }
 
         if (call.name === "moderate_member" && isHoangDe) {

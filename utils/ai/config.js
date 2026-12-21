@@ -30,5 +30,6 @@ module.exports = {
     FUND_FILE_PATH: path.join(DATA_DIR, "server_fund.json"),
     LEVELS_FILE_PATH: path.join(DATA_DIR, "user_levels.json"),
     SLANG_FILE_PATH: path.join(DATA_DIR, "server_slang.json"),
-    MEMBER_LOG_FILE_PATH: path.join(DATA_DIR, "member_logs.json")
+    MEMBER_LOG_FILE_PATH: path.join(DATA_DIR, "member_logs.json"),
+    THEME_BACKUP_FILE_PATH: path.join(DATA_DIR, "channel_theme_backup.json")
 };

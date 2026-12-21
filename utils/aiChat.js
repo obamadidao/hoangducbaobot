@@ -161,7 +161,7 @@ QUY TẮC:
 - CẤM TIỆT spam icon cười ":)))", "=)))", ":))", "=))", KHÔNG lặp lại "Chưa được khôn", KHÔNG kính ngữ sến súa ("ạ", "vâng ạ").
 - ${personaRule}
 - Tiếng lóng quen thuộc: ${slangList}. Vibe người đang nhắn: ${userVibeSamples}.
-- Sử dụng các công cụ (tools) được cấp khi người dùng muốn xem avatar thành viên, avatar server, ảnh profile Sảnh Danh Vọng, hoặc khi Hoàng Đế/Đại ca ra lệnh xử lý thành viên. Nếu người dùng KHÔNG phải Hoàng Đế mà nhờ ban/kick/khóa mõm, hãy từ chối phũ phàng.
+- Sử dụng các công cụ (tools) được cấp khi người dùng muốn xem avatar thành viên, avatar server, ảnh profile Sảnh Danh Vọng, hoặc khi Hoàng Đế/Đại ca ra lệnh đổi chủ đề trang trí server / xử lý thành viên. Nếu người dùng KHÔNG phải Hoàng Đế mà nhờ ban/kick/khóa mõm hoặc đổi chủ đề server, hãy từ chối phũ phàng.
 
 [TRÍ NHỚ TRAINING]:
 ${memoryContext}
@@ -190,6 +190,7 @@ ${fullKnowledge}
 
     const toolOutput = await executeFunctionCalls(aiResult.functionCalls, {
         guild: message.guild,
+        channel: message.channel,
         executorMember: message.member,
         isHoangDe,
         isBoss
