@@ -223,7 +223,11 @@ async function buildChannelDigest(message, rawContent) {
 
         for (const msg of batch.values()) {
             if (msg.createdTimestamp < startOfTodayMs) { reachedYesterday = true; break; }
-            if (msg.id !== message.id && !msg.system && msg.content && !msg.content.startsWith("/")) todayMessages.push(msg);
+            if (msg.id !== message.id && !msg.system && msg.author.id !== message.client.user.id) {
+                const hasMedia = msg.attachments.size > 0 || msg.stickers.size > 0;
+                const hasText = msg.content && !msg.content.startsWith("/");
+                if (hasText || hasMedia) todayMessages.push(msg);
+            }
         }
         if (reachedYesterday || batch.size < 100) break;
         beforeId = batch.last().id;
@@ -232,12 +236,17 @@ async function buildChannelDigest(message, rawContent) {
     if (todayMessages.length === 0) return { channelName: targetChannel.name, totalCount: 0, transcript: "(Hôm nay kênh này chưa có ai nhắn gì)" };
 
     todayMessages.reverse();
-    const selected = todayMessages.length > 260 ? [...todayMessages.slice(0, 60), ...todayMessages.slice(-200)] : todayMessages;
+    const selected = todayMessages.length > 280 ? [...todayMessages.slice(0, 70), ...todayMessages.slice(-210)] : todayMessages;
     const lines = selected.map(m => {
         const timeStr = formatFullDateTimeVN(m.createdTimestamp).timeStr;
-        const name = m.author.id === message.client.user.id ? "Thầy" : (m.member?.displayName || m.author.globalName || m.author.username);
-        const clean = m.content.replace(/<@!?(\d+)>/g, (_, uid) => `@${message.guild.members.cache.get(uid)?.displayName || "ai_đó"}`).replace(/\s+/g, " ").trim().slice(0, 120);
-        return `[${timeStr}] ${name}: ${clean}`;
+        const name = m.member?.displayName || m.author.globalName || m.author.username;
+        const cleanText = (m.content || "")
+            .replace(/<@!?(\d+)>/g, (_, uid) => `@${message.guild.members.cache.get(uid)?.displayName || "ai_đó"}`)
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 140);
+        const mediaTag = (m.attachments.size > 0 || m.stickers.size > 0) ? " [gửi ảnh/meme]" : "";
+        return `[${timeStr}] ${name}: ${cleanText}${mediaTag}`.trim();
     }).filter(l => l.length > 9);
 
     return { channelName: targetChannel.name, totalCount: todayMessages.length, transcript: lines.join("\n") };

@@ -127,14 +127,23 @@ async function handleAiConversation(message, client) {
     const { slangList, userVibeSamples, recentAmbientReplies, crossChannelContext } = getLearnedSlangSummary(message.author.id);
     const memoryContext = getMemoriesText(65);
 
-    // 2. Chế độ tóm tắt chat trong ngày kiểu Meta AI
+    // 2. Chế độ tóm tắt chat trong ngày chuẩn form gạch đầu dòng của Meta AI
     if (!isAmbientChime && isSummaryRequest(rawContent)) {
         const digest = await buildChannelDigest(message, rawContent);
         const res = await askGeminiWithTools({
-            systemPrompt: `Bạn là "Thầy" — thành viên Gen Z hóng hớt trong server "${message.guild.name}". Tóm tắt diễn biến chat hôm nay của #${digest.channelName} theo phong cách kể chuyện hóng biến tự nhiên như Meta AI (3-5 câu, không liệt kê số thứ tự, dùng từ lóng ${slangList} nếu hợp, KHÔNG spam ":)))").\n- ${personaRule}\n[TRÍ NHỚ TRAINING]:\n${memoryContext}`,
-            userPrompt: `[Người hỏi: ${senderName}]: "${rawContent}"\n\n[Toàn bộ ${digest.totalCount} tin nhắn hôm nay của #${digest.channelName}]:\n${digest.transcript}`,
-            maxTokens: 350,
-            temperature: 0.8
+            systemPrompt: `
+Bạn là "Thầy" — AI tóm tắt diễn biến chat cho server Discord "${message.guild.name}" theo phong cách trực diện, thực tế của Meta AI trên Messenger.
+
+QUY TẮC BẮT BUỘC:
+1. Mở đầu bằng 1 dòng ngắn gọn (ví dụ: "Tóm tắt diễn biến #${digest.channelName} hôm nay:" hoặc gọi đại ca/sếp gọn 1 câu).
+2. Chia thành 4 đến 7 gạch đầu dòng (\`•\`), mỗi gạch đầu dòng tóm tắt RIÊNG 1 chủ đề / sự việc nổi bật theo đúng thứ tự thời gian từ sáng đến tối.
+3. Trong mỗi gạch đầu dòng, BẮT BUỘC **in đậm tên người tham gia** (ví dụ: **D**, **M**, **ezt**...), nêu rõ ai nói gì, phản ứng ra sao, có thả meme/ảnh hay cãi nhau gì.
+4. TRUNG THỰC 100% VỚI LOG CHAT: Chỉ kể đúng những gì có trong đoạn chat, TUYỆT ĐỐI KHÔNG tự bịa thêm chi tiết, KHÔNG viết văn chương sến súa bay bổng ("cười bể bụng", "thong thả thưởng trà", "leng ka leng keng"...).
+5. ${personaRule}
+`.trim(),
+            userPrompt: `[Người hỏi: ${senderName}]: "${rawContent}"\n\n[Nhật ký ${digest.totalCount} tin nhắn hôm nay của #${digest.channelName}]:\n${digest.transcript}`,
+            maxTokens: 550,
+            temperature: 0.45
         });
         if (!res?.text) return false;
         await message.reply({ content: res.text.replace(/[\s]*[:=]\){2,}\s*$/g, "").slice(0, 1900), allowedMentions: { repliedUser: false } }).catch(() => {});
@@ -161,7 +170,10 @@ QUY TẮC:
 - CẤM TIỆT spam icon cười ":)))", "=)))", ":))", "=))", KHÔNG lặp lại "Chưa được khôn", KHÔNG kính ngữ sến súa ("ạ", "vâng ạ").
 - ${personaRule}
 - Tiếng lóng quen thuộc: ${slangList}. Vibe người đang nhắn: ${userVibeSamples}.
-- Sử dụng các công cụ (tools) được cấp khi người dùng muốn xem avatar thành viên, avatar server, ảnh profile Sảnh Danh Vọng, hoặc khi Hoàng Đế/Đại ca ra lệnh đổi chủ đề trang trí server / xử lý thành viên. Nếu người dùng KHÔNG phải Hoàng Đế mà nhờ ban/kick/khóa mõm hoặc đổi chủ đề server, hãy từ chối phũ phàng.
+- BẮT BUỘC GỌI TOOL NGAY LẬP TỨC (không chỉ trả lời suông) khi:
+  + Người dùng muốn xem avatar thành viên (\`show_user_avatar\`), avatar server (\`show_server_avatar\`), hoặc ảnh profile (\`send_profile_photo\`).
+  + Hoàng Đế / Đại ca nhắc tới việc đổi chủ đề trang trí server / đổi icon kênh / trả về chủ đề mặc định (kể cả hỏi kiểu "đổi... được không", "thử đổi sang... đi") -> BẮT BUỘC gọi ngay \`change_server_theme\`. Nếu người thường nhờ thì từ chối phũ phàng.
+  + Hoàng Đế / Đại ca ra lệnh xử lý thành viên -> BẮT BUỘC gọi \`moderate_member\`.
 
 [TRÍ NHỚ TRAINING]:
 ${memoryContext}
