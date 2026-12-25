@@ -58,12 +58,16 @@ function ensureUserLevelProfile(data, userId) {
             msgCountBuffer: 0,
             tagContribMsgBuffer: 0,
             voiceMinBuffer: 0,
+            tagContribVoiceBuffer: 0,
             activeBoostTimestamps: [],
             processedBoostMsgIds: []
         };
     }
     if (typeof data[userId].tagContribMsgBuffer !== "number") {
         data[userId].tagContribMsgBuffer = 0;
+    }
+    if (typeof data[userId].tagContribVoiceBuffer !== "number") {
+        data[userId].tagContribVoiceBuffer = 0;
     }
     if (!Array.isArray(data[userId].activeBoostTimestamps)) {
         data[userId].activeBoostTimestamps = [];
@@ -266,7 +270,7 @@ async function handleGuildBoostRevoke(oldMember, newMember) {
     return true;
 }
 
-// 2. Cộng EXP Danh vọng từ Chat
+// 2. Cộng EXP Danh vọng & Cống hiến từ Chat
 // - Thường: 10 tin nhắn = +1 EXP Danh vọng
 // - Đeo Server Tag "𝓝g6": 10 tin nhắn = +2 EXP Danh vọng (gấp đôi) & 30 tin nhắn = +1 EXP Cống hiến
 async function trackMessageForFame(message) {
@@ -293,7 +297,6 @@ async function trackMessageForFame(message) {
         profile.fameExp = updatedFame.exp;
     }
 
-    // Thưởng thêm 1 tẹo điểm Cống hiến cho thành viên đeo Server Tag "𝓝g6" (30 tin nhắn = +1 EXP Cống hiến)
     if (hasTag) {
         profile.tagContribMsgBuffer += 1;
         if (profile.tagContribMsgBuffer >= 30) {
@@ -318,7 +321,7 @@ async function trackMessageForFame(message) {
 
 // 3. Bộ đếm Voice mỗi phút
 // - Thường: 15 phút voice = +1 EXP Danh vọng
-// - Đeo Server Tag "𝓝g6": 15 phút voice = +2 EXP Danh vọng
+// - Đeo Server Tag "𝓝g6": 15 phút voice = +2 EXP Danh vọng & 45 phút voice = +1 EXP Cống hiến
 function startVoiceFameTracker(client) {
     setInterval(async () => {
         try {
@@ -337,30 +340,57 @@ function startVoiceFameTracker(client) {
                     if (guild.afkChannelId && voiceState.channelId === guild.afkChannelId) continue;
 
                     const profile = ensureUserLevelProfile(data, member.id);
+                    const hasTag = await hasActiveServerTag(member.user, guild.id);
+
                     profile.voiceMinBuffer += 1;
                     hasChanged = true;
 
                     if (profile.voiceMinBuffer >= 15) {
-                        const oldLevel = profile.fameLevel;
+                        const oldFameLevel = profile.fameLevel;
                         const blocks = Math.floor(profile.voiceMinBuffer / 15);
                         profile.voiceMinBuffer = profile.voiceMinBuffer % 15;
 
-                        const hasTag = await hasActiveServerTag(member.user, guild.id);
-                        const gainedExp = hasTag ? blocks * 2 : blocks;
+                        const gainedFameExp = hasTag ? blocks * 2 : blocks;
+                        const updatedFame = recalculateLevel(profile.fameLevel, profile.fameExp + gainedFameExp);
+                        profile.fameLevel = updatedFame.level;
+                        profile.fameExp = updatedFame.exp;
 
-                        const updated = recalculateLevel(profile.fameLevel, profile.fameExp + gainedExp);
-                        profile.fameLevel = updated.level;
-                        profile.fameExp = updated.exp;
-
-                        if (profile.fameLevel > oldLevel) {
+                        if (profile.fameLevel > oldFameLevel) {
                             levelUpsToAnnounce.push({
                                 guild,
                                 userId: member.id,
-                                oldLevel,
+                                category: "fame",
+                                oldLevel: oldFameLevel,
                                 newLevel: profile.fameLevel,
                                 profile: { ...profile },
                                 voiceChannel: voiceState.channel
                             });
+                        }
+                    }
+
+                    // Thưởng thêm +1 EXP Cống hiến mỗi 45 phút treo Voice cho thành viên đeo Server Tag "𝓝g6"
+                    if (hasTag) {
+                        profile.tagContribVoiceBuffer += 1;
+                        if (profile.tagContribVoiceBuffer >= 45) {
+                            const oldContribLevel = profile.contribLevel;
+                            const contribGain = Math.floor(profile.tagContribVoiceBuffer / 45);
+                            profile.tagContribVoiceBuffer = profile.tagContribVoiceBuffer % 45;
+
+                            const updatedContrib = recalculateLevel(profile.contribLevel, profile.contribExp + contribGain);
+                            profile.contribLevel = updatedContrib.level;
+                            profile.contribExp = updatedContrib.exp;
+
+                            if (profile.contribLevel > oldContribLevel) {
+                                levelUpsToAnnounce.push({
+                                    guild,
+                                    userId: member.id,
+                                    category: "contrib",
+                                    oldLevel: oldContribLevel,
+                                    newLevel: profile.contribLevel,
+                                    profile: { ...profile },
+                                    voiceChannel: voiceState.channel
+                                });
+                            }
                         }
                     }
                 }
@@ -374,7 +404,7 @@ function startVoiceFameTracker(client) {
                 await sendLevelUpAnnouncement(
                     item.guild,
                     item.userId,
-                    "fame",
+                    item.category,
                     item.oldLevel,
                     item.newLevel,
                     item.profile,
